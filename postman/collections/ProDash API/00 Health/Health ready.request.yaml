@@ -1,0 +1,20 @@
+$kind: http-request
+name: 'Health ready'
+order: 2000
+method: GET
+url: '{{base_url}}/api/v1/health/ready'
+description: |-
+  Debug steps:
+  1. Send the request and read the Console: every run logs `[DEBUG] METHOD path -> status in N ms | X-Request-ID=...`.
+  2. 503 -> central DB unreachable: check CENTRAL_DATABASE_URL, DB host/firewall, pool settings.
+  3. Compare latency in the [DEBUG] line with CENTRAL_DB_CONNECT_TIMEOUT_S.
+  4. Failures: copy X-Request-ID and search the server log for it.
+auth:
+  type: noauth
+scripts:
+  - type: afterResponse
+    language: text/javascript
+    code: |-
+      // Debug step 2 (this request): contract checks + request-specific diagnosis.
+      pm.test('status is 200 or 503', () => pm.expect([200, 503]).to.include(pm.response.code));
+      if (pm.response.code === 503) console.error('[DEBUG] not ready: ' + pm.response.text().slice(0, 300));

@@ -1,0 +1,31 @@
+$kind: http-request
+name: 'Refresh token'
+order: 2000
+method: POST
+url: '{{base_url}}/api/v1/auth/refresh'
+description: |-
+  Debug steps:
+  1. Send the request and read the Console: every run logs `[DEBUG] METHOD path -> status in N ms | X-Request-ID=...`.
+  2. The old refresh token is revoked on success. Re-sending it revokes EVERY token of the user (replay protection) - run Login again.
+  3. 401 -> token revoked/expired; 422 -> refresh_token missing.
+  4. Failures: copy X-Request-ID and search the server log for it.
+headers:
+  - key: Content-Type
+    value: 'application/json'
+body:
+  type: json
+  content: |-
+    {
+      "refresh_token": "{{refresh_token}}"
+    }
+auth:
+  type: noauth
+scripts:
+  - type: afterResponse
+    language: text/javascript
+    code: |-
+      // Debug step 2 (this request): contract checks + request-specific diagnosis.
+      pm.test('status is 200', () => pm.response.to.have.status(200));
+      const j = pm.response.json();
+      pm.test('rotated pair returned', () => pm.expect(j).to.include.all.keys('access_token', 'refresh_token'));
+      if (j.access_token) { pm.environment.set('access_token', j.access_token); pm.environment.set('refresh_token', j.refresh_token); }

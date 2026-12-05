@@ -47,6 +47,11 @@ class Settings(BaseSettings):
     central_db_pool_size: int = Field(default=5, ge=1)
     central_db_max_overflow: int = Field(default=10, ge=0)
     central_db_connect_timeout_s: int = Field(default=10, ge=1)
+    central_db_pool_timeout_s: int = Field(
+        default=10,
+        ge=1,
+        description="Seconds a request waits for a free central connection before answering 503.",
+    )
     legacy_mysql_url: SecretStr | None = Field(
         default=None, description="Source for the migrate-central-data CLI."
     )

@@ -1,0 +1,17 @@
+$kind: http-request
+name: 'Plant to zone map'
+order: 3000
+method: GET
+url: '{{base_url}}/api/v1/plants/zone-map'
+description: |-
+  Debug steps:
+  1. Send the request and read the Console: every run logs `[DEBUG] METHOD path -> status in N ms | X-Request-ID=...`.
+  2. Empty/short map -> zone data missing in central DB; compare with legacy zone-maps (parity).
+  3. Failures: copy X-Request-ID and search the server log for it.
+scripts:
+  - type: afterResponse
+    language: text/javascript
+    code: |-
+      // Debug step 2 (this request): contract checks + request-specific diagnosis.
+      pm.test('status is 200', () => pm.response.to.have.status(200));
+      console.log('[DEBUG] zone map: ' + pm.response.text().slice(0, 300));

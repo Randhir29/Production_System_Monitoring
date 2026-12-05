@@ -1,0 +1,20 @@
+$kind: http-request
+name: 'List static plants'
+order: 1000
+method: GET
+url: '{{base_url}}/api/v1/plants'
+description: |-
+  Debug steps:
+  1. Send the request and read the Console: every run logs `[DEBUG] METHOD path -> status in N ms | X-Request-ID=...`.
+  2. Empty -> STATIC_PLANT_CONFIG_PATH wrong or config/static_plant_config.yaml has no `plants` map.
+  3. Pick a `value` from here for the {{plant}} variable.
+  4. Failures: copy X-Request-ID and search the server log for it.
+scripts:
+  - type: afterResponse
+    language: text/javascript
+    code: |-
+      // Debug step 2 (this request): contract checks + request-specific diagnosis.
+      pm.test('status is 200', () => pm.response.to.have.status(200));
+      const j = pm.response.json();
+      pm.test('plants is a non-empty array', () => pm.expect(j.plants).to.be.an('array').that.is.not.empty);
+      console.log('[DEBUG] static plants: ' + j.plants.length);

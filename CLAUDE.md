@@ -56,4 +56,52 @@ All secrets come from `.env` (gitignored). Use `.env.example` with placeholder v
 4. OpenAPI doc strings on every route
 5. No linting errors (`ruff check .`)
 
+## Engineering Workflow and Obsidian Knowledge Management
+
+### Before Starting Work
+
+- Read `agent.md` fully and follow its business rules.
+- Review `docs/development/EXECUTION-ROADMAP.md` for the current execution phase.
+- Inspect Git branch, working-tree status, recent changes, and relevant tests before modifying files.
+- Verify the actual repository structure and current implementation before assuming anything about the code.
+- Review relevant Obsidian notes using the configured MCP integration when available.
+
+### Development Workflow
+
+- Execute the roadmap one phase at a time.
+- Before significant implementation, explain the objective, affected files, proposed changes, risks, and acceptance criteria.
+- Preserve existing business logic, approved API contracts, and legacy behavior.
+- Do not begin frontend development until backend testing, schema discovery, analytics requirements, and frontend scope have been reviewed and approved.
+- Never modify production data or execute destructive operations without explicit authorization.
+- Keep plant database connections read-only.
+- Do not replace existing implementations merely to match the proposed project layout.
+
+### Testing and Evidence
+
+- Report actual commands executed, test results, failures, and limitations.
+- Never claim that a test, database connection, or integration succeeded without evidence.
+- Investigate failures instead of silently skipping, suppressing, or weakening tests.
+- Distinguish verified facts, assumptions, proposed changes, and unresolved blockers.
+
+### Obsidian Knowledge Management
+
+- Reuse the existing Obsidian vault and MCP integration.
+- Verify MCP connectivity and the approved vault location before attempting operations.
+- Record meaningful architecture explanations, data dictionaries, SQL explanations, analytics definitions, testing evidence, decisions, and learning notes in the appropriate existing folders.
+- Avoid creating duplicate notes or folders unnecessarily.
+- Never store API keys, passwords, tokens, or unrestricted sensitive production data in notes.
+- If Obsidian access fails, report the error. Do not claim that notes were created or updated unless the operation succeeded.
+
+### Phase Completion
+
+At the end of each phase, report:
+
+1. Work completed.
+2. Files created or modified.
+3. Tests executed and actual results.
+4. Obsidian notes actually created or updated.
+5. Outstanding issues and blockers.
+6. Recommended next steps.
+
+Stop at the end of each phase and wait for explicit approval before proceeding.
 ```

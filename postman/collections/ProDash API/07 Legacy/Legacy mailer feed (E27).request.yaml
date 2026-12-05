@@ -1,0 +1,39 @@
+$kind: http-request
+name: 'Legacy mailer feed (E27)'
+order: 17000
+method: POST
+url: '{{base_url}}/prodash/performance-report'
+description: |-
+  Debug steps:
+  1. Send the request and read the Console: every run logs `[DEBUG] METHOD path -> status in N ms | X-Request-ID=...`.
+  2. Auth: X-API-Key (service key) OR admin JWT. 401/403 -> key not in SERVICE_API_KEYS and token not admin.
+  3. JSON body with from/to/plant (same as v1 mail rows).
+  4. Failures: copy X-Request-ID and search the server log for it.
+headers:
+  - key: Content-Type
+    value: 'application/json'
+  - key: X-API-Key
+    value: '{{service_api_key}}'
+    description: 'Service key; alternative to bearer admin JWT'
+body:
+  type: json
+  content: |-
+    {
+      "from": "{{from_date}}",
+      "to": "{{to_date}}",
+      "plant": "{{plant}}"
+    }
+auth:
+  type: bearer
+  credentials:
+    - key: token
+      value: '{{access_token}}'
+scripts:
+  - type: afterResponse
+    language: text/javascript
+    code: |-
+      // Debug step 2 (this request): contract checks + request-specific diagnosis.
+      pm.test('status is 200', () => pm.response.to.have.status(200));
+      const j = pm.response.json();
+      pm.test('rows array', () => pm.expect(j).to.be.an('array'));
+      pm.test('CORS * as legacy', () => pm.expect(pm.response.headers.get('Access-Control-Allow-Origin')).to.eql('*'));

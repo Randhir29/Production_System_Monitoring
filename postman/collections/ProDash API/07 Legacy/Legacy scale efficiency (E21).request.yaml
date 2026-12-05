@@ -1,0 +1,33 @@
+$kind: http-request
+name: 'Legacy scale efficiency (E21)'
+order: 10000
+method: POST
+url: '{{base_url}}/prodash/getScaleEfficiencyDetailsTableData2'
+description: |-
+  Debug steps:
+  1. Send the request and read the Console: every run logs `[DEBUG] METHOD path -> status in N ms | X-Request-ID=...`.
+  2. Form-urlencoded (NOT JSON): plant, from (ms), to (ms), carousal (spelled with an a).
+  3. status=failure on 200 -> plant error or missing carousal_config.
+  4. Failures: copy X-Request-ID and search the server log for it.
+body:
+  type: urlencoded
+  content:
+    - key: plant
+      value: '{{plant}}'
+    - key: from
+      value: '{{from_ms}}'
+    - key: to
+      value: '{{to_ms}}'
+    - key: carousal
+      value: '0'
+auth:
+  type: noauth
+scripts:
+  - type: afterResponse
+    language: text/javascript
+    code: |-
+      // Debug step 2 (this request): contract checks + request-specific diagnosis.
+      pm.test('status is 200', () => pm.response.to.have.status(200));
+      const j = pm.response.json();
+      pm.test('status field present', () => pm.expect(j).to.have.property('status'));
+      if (j.status === 'success') pm.test('tabledata is array', () => pm.expect(j.tabledata).to.be.an('array'));

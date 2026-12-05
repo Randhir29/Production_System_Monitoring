@@ -1,0 +1,35 @@
+$kind: http-request
+name: 'Accuracy trend'
+order: 3000
+method: GET
+url: '{{base_url}}/api/v1/plants/:plant/tables/accuracy-trend?from={{from_dt}}&to={{to_dt}}&carousel=1&cyl_type=1'
+description: |-
+  Debug steps:
+  1. Send the request and read the Console: every run logs `[DEBUG] METHOD path -> status in N ms | X-Request-ID=...`.
+  2. from/to are local datetimes `YYYY-MM-DD HH:MM[:SS]` (NOT epoch). Other formats -> 422.
+  3. carousel and cyl_type required, 1 or 2.
+  4. Failures: copy X-Request-ID and search the server log for it.
+pathVariables:
+  - key: plant
+    value: '{{plant}}'
+    description: 'Plant short_name'
+queryParams:
+  - key: from
+    value: '{{from_dt}}'
+    description: 'YYYY-MM-DD HH:MM[:SS]'
+  - key: to
+    value: '{{to_dt}}'
+    description: 'YYYY-MM-DD HH:MM[:SS]'
+  - key: carousel
+    value: '1'
+    description: '1 or 2'
+  - key: cyl_type
+    value: '1'
+    description: '1 or 2'
+scripts:
+  - type: afterResponse
+    language: text/javascript
+    code: |-
+      // Debug step 2 (this request): contract checks + request-specific diagnosis.
+      pm.test('status is 200', () => pm.response.to.have.status(200));
+      console.log('[DEBUG] ' + pm.response.text().slice(0, 300));

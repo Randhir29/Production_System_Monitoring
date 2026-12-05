@@ -1,0 +1,28 @@
+$kind: http-request
+name: 'Legacy performance report V1 (E25)'
+order: 14000
+method: POST
+url: '{{base_url}}/prodash/getPerformanceReport'
+description: |-
+  Debug steps:
+  1. Send the request and read the Console: every run logs `[DEBUG] METHOD path -> status in N ms | X-Request-ID=...`.
+  2. Needs read role (viewer/officer/admin) unless AUTH_ENABLED=false.
+  3. Any plant error -> 200 failure payload.
+  4. Failures: copy X-Request-ID and search the server log for it.
+body:
+  type: urlencoded
+  content:
+    - key: plant
+      value: '{{plant}}'
+    - key: from
+      value: '{{from_ms}}'
+    - key: to
+      value: '{{to_ms}}'
+scripts:
+  - type: afterResponse
+    language: text/javascript
+    code: |-
+      // Debug step 2 (this request): contract checks + request-specific diagnosis.
+      pm.test('status is 200', () => pm.response.to.have.status(200));
+      const j = pm.response.json();
+      pm.test('status field present', () => pm.expect(j).to.have.property('status'));

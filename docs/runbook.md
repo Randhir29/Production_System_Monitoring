@@ -35,6 +35,7 @@ Keep `Database.php` and the CSV out of git and out of the image (`.gitignore` an
 | `APP_ENV=production` | Swagger/ReDoc/openapi are disabled unless `DOCS_ENABLED=true`. |
 | `AUTH_ENABLED=true` | Keep on. `false` is only for a closed network during migration. |
 | `JWT_SECRET_KEY` | At least 32 random characters; rotating it logs everyone out. |
+| `CENTRAL_DB_POOL_TIMEOUT_S` | 10 s default: how long a request waits for a free central DB connection before the API answers 503 `SERVICE_BUSY` with `Retry-After: 1`. Central connections are held only briefly (they are released before plant queries), so a wait this long means real starvation: look at `slow query` warnings and `CENTRAL_DB_POOL_SIZE` / `CENTRAL_DB_MAX_OVERFLOW` before raising it. |
 | `PLANT_DB_CONNECT_TIMEOUT_S` | 10 s default. |
 | `PLANT_DB_STATEMENT_TIMEOUT_MS` | 120000; long V2 ranges are heavy. Raise only with the plant DBA. |
 | `PLANT_MAX_CONCURRENCY` | Concurrent plant queries per plant per process (default 4). Total load on a plant is this times the replica count. |
@@ -73,6 +74,7 @@ It fires V2 for every plant in `GET /plants` at once (`--concurrency` 55), print
 | `Unknown Plant` on connectivity | Plant not in static `plants` (D-13) or no credentials in `plants` | Add to the YAML and rebuild; run `import-plant-connections`. |
 | User cannot log in | Locked, inactive, banned, deleted | Same 401 for all of them by design. Unlock: `UPDATE users SET failed_login_count = 0, locked_until = NULL WHERE username = '...'`. Check `active`, `status`, `deleted_at`. |
 | Everyone gets 401 | `JWT_SECRET_KEY` changed, clock skew | Users log in again; check NTP. |
+| 503 `SERVICE_BUSY` | No free central DB connection within `CENTRAL_DB_POOL_TIMEOUT_S` (or a pool timeout on a plant engine) | Check central DB load and `slow query` warnings; clients should honour `Retry-After`. Raise the pool size only after finding what holds connections. |
 | Dashboard slow | Plant query slow | Look for `slow query` warnings; check the plant indexes (agent.md §12.2); consider `RESPONSE_CACHE_TTL_S`. |
 
 ## 7. Credentials and secrets

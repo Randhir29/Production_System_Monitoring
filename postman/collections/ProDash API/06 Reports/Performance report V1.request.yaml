@@ -1,0 +1,29 @@
+$kind: http-request
+name: 'Performance report V1'
+order: 1000
+method: GET
+url: '{{base_url}}/api/v1/plants/:plant/reports/performance?from_ms={{from_ms}}&to_ms={{to_ms}}'
+description: |-
+  Debug steps:
+  1. Send the request and read the Console: every run logs `[DEBUG] METHOD path -> status in N ms | X-Request-ID=...`.
+  2. Heaviest queries: watch the response time in the [DEBUG] line against PLANT_DB_STATEMENT_TIMEOUT_MS.
+  3. 503 SERVICE_BUSY -> honour Retry-After; PLANT_MAX_CONCURRENCY limits parallel plant queries.
+  4. Failures: copy X-Request-ID and search the server log for it.
+pathVariables:
+  - key: plant
+    value: '{{plant}}'
+    description: 'Plant short_name'
+queryParams:
+  - key: from_ms
+    value: '{{from_ms}}'
+    description: 'Epoch milliseconds'
+  - key: to_ms
+    value: '{{to_ms}}'
+    description: 'Epoch milliseconds'
+scripts:
+  - type: afterResponse
+    language: text/javascript
+    code: |-
+      // Debug step 2 (this request): contract checks + request-specific diagnosis.
+      pm.test('status is 200', () => pm.response.to.have.status(200));
+      console.log('[DEBUG] ' + pm.response.text().slice(0, 300));

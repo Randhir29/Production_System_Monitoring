@@ -10,6 +10,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import hashlib
 import hmac
 import logging
@@ -102,6 +103,16 @@ def _dummy_hash() -> str:
     return hash_password("prodash-timing-equaliser")
 
 
+async def _verify(password: str, password_hash: str) -> bool:
+    """bcrypt takes ~100-350 ms of CPU, so run it in a worker thread and keep the event loop free."""
+    return await asyncio.to_thread(verify_password, password, password_hash)
+
+
+async def _verify_dummy(password: str) -> None:
+    """Spend the same time as a real check (unknown or locked account) without blocking the loop."""
+    await asyncio.to_thread(lambda: verify_password(password, _dummy_hash()))
+
+
 class AuthService:
     """Login, token refresh and profile lookup."""
 
@@ -124,15 +135,15 @@ class AuthService:
         now = self._clock()
         user = await self._users.find_by_login(username_or_email.strip())
         if user is None:
-            verify_password(password, _dummy_hash())  # equalise timing with the real path
+            await _verify_dummy(password)  # equalise timing with the real path
             raise AuthError("Invalid credentials")
 
         if user.locked_until is not None and user.locked_until > now:
-            verify_password(password, _dummy_hash())
+            await _verify_dummy(password)
             logger.warning("login refused: account locked user_id=%s", user.id)
             raise AuthError("Invalid credentials")
 
-        if not verify_password(password, user.password_hash):
+        if not await _verify(password, user.password_hash):
             await self._register_failure(user, now)
             raise AuthError("Invalid credentials")
 
@@ -141,7 +152,9 @@ class AuthService:
             raise AuthError("Invalid credentials")
 
         if password_needs_rehash(user.password_hash):
-            await self._users.set_password_hash(user.id, hash_password(password), now)
+            await self._users.set_password_hash(
+                user.id, await asyncio.to_thread(hash_password, password), now
+            )
         if user.failed_login_count or user.locked_until:
             await self._users.set_lockout(user.id, 0, None)
         pair = await self._issue(user.id, now)
@@ -154,13 +167,12 @@ class AuthService:
         return user.active and user.deleted_at is None and (user.status or "").lower() != BANNED_STATUS
 
     async def _register_failure(self, user: UserRecord, now: datetime) -> None:
-        stale_lock = user.locked_until is not None and user.locked_until <= now
-        count = 1 if stale_lock else user.failed_login_count + 1
-        locked_until = None
-        if count >= self._settings.login_max_attempts:
-            locked_until = now + timedelta(minutes=self._settings.login_lockout_minutes)
+        """Count the failure in the database (atomic), so parallel guesses are all counted."""
+        limit = self._settings.login_max_attempts
+        lock_until = now + timedelta(minutes=self._settings.login_lockout_minutes)
+        count = await self._users.record_failed_login(user.id, now, limit, lock_until)
+        if count >= limit:
             logger.warning("account locked after %s failures user_id=%s", count, user.id)
-        await self._users.set_lockout(user.id, count, locked_until)
         await self._users.commit()
 
     # ---- refresh -----------------------------------------------------------------------

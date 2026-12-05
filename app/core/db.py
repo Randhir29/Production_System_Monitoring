@@ -9,7 +9,9 @@
 from __future__ import annotations
 
 import asyncio
+import hmac
 import logging
+import os
 import sys
 import time
 from collections import OrderedDict
@@ -77,6 +79,7 @@ def create_central_engine(settings: Settings) -> AsyncEngine:
         settings.central_database_url.get_secret_value(),
         pool_size=settings.central_db_pool_size,
         max_overflow=settings.central_db_max_overflow,
+        pool_timeout=settings.central_db_pool_timeout_s,
         pool_pre_ping=True,
         pool_recycle=1800,
         connect_args={"connect_timeout": settings.central_db_connect_timeout_s},
@@ -101,12 +104,22 @@ async def ping_engine(engine: AsyncEngine) -> bool:
     return True
 
 
-@dataclass(slots=True)
+@dataclass(slots=True, eq=False)
 class _PlantEntry:
+    """One cached plant engine. ``fingerprint`` identifies the password it was built with."""
+
     engine: AsyncEngine
     sessions: async_sessionmaker[AsyncSession]
     semaphore: asyncio.Semaphore
     created_at: float = field(default_factory=time.monotonic)
+    fingerprint: str = field(default="", repr=False)
+    leases: int = 0  # requests currently holding this entry (see PlantDatabases._acquire_entry)
+    retired: bool = False  # removed from the cache; the engine is disposed once nobody holds it
+    disposed: bool = False  # dispose() finished (or failed with an expected error): never run twice
+    disposing: bool = False  # dispose() is running right now
+    dispose_failed: bool = False  # dispose() raised an unexpected error; kept in PlantDatabases._failed
+    host: str = ""  # identification for logs only (no credentials)
+    dbname: str = ""
 
 
 class PlantDatabases:
@@ -123,6 +136,10 @@ class PlantDatabases:
         self._entries: OrderedDict[PlantKey, _PlantEntry] = OrderedDict()
         self._lock = asyncio.Lock()
         self._bootstrapped: set[PlantKey] = set()
+        self._retiring: set[_PlantEntry] = set()  # retired but still leased by running requests
+        self._disposals: set[asyncio.Task[None]] = set()  # in-flight disposal tasks (strong references)
+        self._failed: set[_PlantEntry] = set()  # engines whose dispose() raised an unexpected error
+        self._salt = os.urandom(16)  # per process, memory only: fingerprints cannot be compared or reversed
 
     @staticmethod
     def build_url(host: str, port: int, dbname: str, user: str, password: str) -> URL:
@@ -159,25 +176,140 @@ class PlantDatabases:
             semaphore=asyncio.Semaphore(s.plant_max_concurrency),
         )
 
+    def _fingerprint(self, password: str) -> str:
+        """Keyed one-way digest of the password, to notice a rotation without storing the secret."""
+        return hmac.new(self._salt, password.encode(), "sha256").hexdigest()
+
     async def _acquire_entry(self, key: PlantKey, password: str, ttl_s: float) -> _PlantEntry:
-        stale: list[AsyncEngine] = []
+        """Return the cached entry for ``key`` with a lease on it; callers must ``_release_entry``.
+
+        The central ``plants`` row is read on every request, so a changed password arrives here
+        as a different fingerprint. The stale entry is then replaced under the cache lock, which
+        means no request can be handed the old engine once the new one exists. The lease is taken
+        under the same lock so an engine can never be disposed between lookup and use.
+
+        Cancellation safety: everything that changes state happens under the lock, with no
+        ``await`` in between. Disposing superseded engines (slow, outside the lock) is shielded, so
+        a cancelled caller cannot strand them, and if anything interrupts that wait the caller's
+        lease is given back before the error propagates. A lease is therefore either handed to
+        the caller or released, never lost.
+        """
+        fingerprint = self._fingerprint(password)
         async with self._lock:
+            removed: list[_PlantEntry] = []
             now = time.monotonic()
             for k, e in list(self._entries.items()):
                 if now - e.created_at > ttl_s:
-                    stale.append(self._entries.pop(k).engine)
+                    removed.append(self._entries.pop(k))
             entry = self._entries.get(key)
+            if entry is not None and entry.fingerprint != fingerprint:
+                removed.append(self._entries.pop(key))
+                logger.info("plant db credentials changed, engine replaced host=%s db=%s", key[0], key[2])
+                entry = None
             if entry is None:
                 host, port, dbname, user = key
                 entry = self._create_entry(self.build_url(host, port, dbname, user, password))
+                entry.fingerprint = fingerprint
+                entry.host, entry.dbname = host, dbname
                 self._entries[key] = entry
             self._entries.move_to_end(key)
             while len(self._entries) > self._settings.plant_engine_cache_max:
                 _, evicted = self._entries.popitem(last=False)
-                stale.append(evicted.engine)
-        for engine in stale:
-            await engine.dispose()
+                if evicted is not entry:
+                    removed.append(evicted)
+            entry.leases += 1
+            idle = [e for e in removed if self._take_out(e)]
+        if idle:
+            try:
+                await self._dispose_in_background(idle)
+            except BaseException:
+                await self._release_entry(entry)
+                raise
         return entry
+
+    def _take_out(self, entry: _PlantEntry) -> bool:
+        """Mark an entry retired (no await). True if idle, i.e. its engine can be disposed now."""
+        entry.retired = True
+        if entry.leases == 0:
+            return True
+        self._retiring.add(entry)  # disposed when its last request lets go, or at shutdown
+        return False
+
+    async def _release_entry(self, entry: _PlantEntry) -> None:
+        """Give a lease back; dispose a retired entry's engine when the last lease goes."""
+        entry.leases -= 1
+        if entry.retired and entry.leases == 0:
+            await self._dispose_in_background([entry])
+
+    async def _retire(self, entry: _PlantEntry) -> None:
+        """Take an entry out of service; dispose its engine now, or when the last request lets go."""
+        if self._take_out(entry):
+            await self._dispose_in_background([entry])
+
+    def _start_disposal(self, entries: list[_PlantEntry]) -> asyncio.Task[None]:
+        """Run the disposal of ``entries`` as a tracked task, so shutdown can wait for it."""
+        task = asyncio.get_running_loop().create_task(self._dispose_engines(entries))
+        self._disposals.add(task)
+        task.add_done_callback(self._disposals.discard)
+        return task
+
+    async def _dispose_in_background(self, entries: list[_PlantEntry]) -> None:
+        """Dispose ``entries`` and wait for it, but let it finish even if the caller is cancelled."""
+        await asyncio.shield(self._start_disposal(entries))
+
+    async def _wait_for_disposals(self) -> None:
+        """Wait until no disposal task is running (also those started while waiting)."""
+        while self._disposals:
+            await asyncio.wait(set(self._disposals))  # unlike gather, never cancels the tasks
+
+    async def _dispose_engines(self, entries: list[_PlantEntry]) -> None:
+        for entry in entries:  # one engine's failure never stops the next one (L-2)
+            await self._dispose_engine(entry)
+
+    async def _dispose_engine(self, entry: _PlantEntry) -> None:
+        """Dispose one engine at most once at a time.
+
+        * Success: ``disposed``.
+        * ``SQLAlchemyError`` / ``OSError``: logged as a warning and treated as disposed (best effort;
+          the pool has already dropped what it could).
+        * Any other exception: logged as an error with its type only, the entry is *not* marked
+          disposed, and it stays in ``_failed`` so shutdown retries it once and reports leftovers.
+        """
+        if entry.disposed or entry.disposing:
+            return
+        entry.disposing = True
+        self._retiring.discard(entry)
+        try:
+            await entry.engine.dispose()
+        except (SQLAlchemyError, OSError) as exc:
+            entry.disposed = True
+            self._failed.discard(entry)
+            logger.warning(
+                "plant engine dispose failed error=%s host=%s db=%s",
+                type(exc).__name__,
+                entry.host,
+                entry.dbname,
+            )
+        except Exception as exc:  # noqa: BLE001 - isolate this engine so the rest of the batch is disposed
+            entry.dispose_failed = True
+            self._failed.add(entry)
+            logger.error(
+                "plant engine dispose failed unexpectedly error=%s host=%s db=%s",
+                type(exc).__name__,
+                entry.host,
+                entry.dbname,
+            )
+        else:
+            entry.disposed = True
+            entry.dispose_failed = False
+            self._failed.discard(entry)
+        finally:
+            entry.disposing = False
+
+    @property
+    def undisposed_engines(self) -> int:
+        """Engines whose disposal failed unexpectedly and has not succeeded since."""
+        return len(self._failed)
 
     @asynccontextmanager
     async def session(
@@ -197,33 +329,36 @@ class PlantDatabases:
         """
         key: PlantKey = (host, port, dbname, user)
         entry = await self._acquire_entry(key, password, self._settings.plant_engine_ttl_s)
-        async with entry.semaphore:
-            session = entry.sessions()
-            started = time.perf_counter()
-            try:
-                await session.connection()
-            except Exception as exc:
-                logger.warning(
-                    "plant db connection failed host=%s port=%s db=%s latency_ms=%.1f error=%s",
+        try:
+            async with entry.semaphore:
+                session = entry.sessions()
+                started = time.perf_counter()
+                try:
+                    await session.connection()
+                except Exception as exc:
+                    logger.warning(
+                        "plant db connection failed host=%s port=%s db=%s latency_ms=%.1f error=%s",
+                        host,
+                        port,
+                        dbname,
+                        (time.perf_counter() - started) * 1000,
+                        type(exc).__name__,
+                    )
+                    await session.close()
+                    raise
+                logger.info(
+                    "plant db connection ok host=%s port=%s db=%s latency_ms=%.1f",
                     host,
                     port,
                     dbname,
                     (time.perf_counter() - started) * 1000,
-                    type(exc).__name__,
                 )
-                await session.close()
-                raise
-            logger.info(
-                "plant db connection ok host=%s port=%s db=%s latency_ms=%.1f",
-                host,
-                port,
-                dbname,
-                (time.perf_counter() - started) * 1000,
-            )
-            try:
-                yield session
-            finally:
-                await session.close()
+                try:
+                    yield session
+                finally:
+                    await session.close()
+        finally:
+            await self._release_entry(entry)
 
     @asynccontextmanager
     async def rw_session(
@@ -268,17 +403,36 @@ class PlantDatabases:
         self._bootstrapped.add((host, port, dbname, user))
 
     async def invalidate(self, host: str, port: int, dbname: str, user: str) -> None:
-        """Drop and dispose the cached engine for a plant (e.g. after its credentials change)."""
+        """Drop the cached engine for a plant (e.g. after its credentials change).
+
+        The engine is disposed now if idle, otherwise when its last running request finishes.
+        """
         self._bootstrapped.discard((host, port, dbname, user))
         async with self._lock:
             entry = self._entries.pop((host, port, dbname, user), None)
-        if entry is not None:
-            await entry.engine.dispose()
+            idle = entry is not None and self._take_out(entry)
+        if entry is not None and idle:
+            await self._dispose_in_background([entry])
 
     async def dispose(self) -> None:
-        """Dispose every cached plant engine (application shutdown)."""
+        """Dispose every plant engine (application shutdown) and wait until it is done.
+
+        Covers cached engines, retired engines that running requests still hold (a late lease
+        release then does nothing) and disposals already in flight, e.g. after a credential
+        rotation. Engines whose disposal failed unexpearlier get one more attempt; any that still
+        fail are reported in the log and counted in ``undisposed_engines``. Safe to call twice.
+        """
+        previously_failed = list(self._failed)
         async with self._lock:
-            entries = list(self._entries.values())
+            entries = [*self._entries.values(), *self._retiring]
             self._entries.clear()
-        for entry in entries:
-            await entry.engine.dispose()
+            for entry in entries:
+                entry.retired = True
+        if entries:
+            self._start_disposal(entries)
+        await self._wait_for_disposals()
+        if previously_failed:
+            self._start_disposal(previously_failed)
+            await self._wait_for_disposals()
+        if self._failed:
+            logger.error("shutdown: %d plant engine(s) could not be disposed", len(self._failed))

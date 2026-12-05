@@ -70,7 +70,7 @@ def get_plant_access(
     databases: Annotated[PlantDatabases, Depends(get_plant_databases)],
     settings: SettingsDep,
 ) -> PlantAccess:
-    return PlantAccess(PlantRepository(session), databases, settings)
+    return PlantAccess(PlantRepository(session), databases, settings, release_central=session.rollback)
 
 
 def get_plant_service(session: CentralSession, static: StaticConfig) -> PlantService:

@@ -10,6 +10,7 @@ from __future__ import annotations
 import json
 import logging
 import logging.config
+import re
 import time
 import uuid
 from collections.abc import AsyncIterator, Awaitable, Callable
@@ -21,6 +22,7 @@ from fastapi.encoders import jsonable_encoder
 from fastapi.exceptions import RequestValidationError
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
+from sqlalchemy.exc import TimeoutError as PoolTimeoutError
 from starlette.exceptions import HTTPException as StarletteHTTPException
 
 from app.api import legacy as legacy_api
@@ -33,13 +35,28 @@ from app.core.db import (
     create_central_engine,
     create_central_sessionmaker,
 )
-from app.core.errors import AppError
+from app.core.errors import AppError, ServiceBusy
 from app.domain.static_config import load_static_config
 
 logger = logging.getLogger("prodash.main")
 access_logger = logging.getLogger("prodash.access")
 
 REQUEST_ID_HEADER = "X-Request-ID"
+# Letters, digits, dot, underscore and hyphen, 1-64 characters (agent.md §7.7). Matched with
+# fullmatch: a "$" anchor would also accept a trailing newline.
+REQUEST_ID_PATTERN = re.compile(r"[A-Za-z0-9._-]{1,64}")
+
+
+def resolve_request_id(supplied: str | None) -> str:
+    """Return the client's request id if it is safe to echo and log, else a fresh server-side id.
+
+    The id is copied into a response header, the error envelope and log lines, so anything that
+    could forge a log entry or a header (line breaks, spaces, control characters, ``key=value``
+    text, non-ASCII, very long values) is replaced rather than sanitised.
+    """
+    if supplied is not None and REQUEST_ID_PATTERN.fullmatch(supplied):
+        return supplied
+    return uuid.uuid4().hex
 
 
 class _JsonFormatter(logging.Formatter):
@@ -74,6 +91,18 @@ def _configure_logging(settings: Settings) -> None:
             },
             "loggers": {"prodash": {"level": settings.log_level, "handlers": ["console"]}},
         }
+    )
+
+
+def _log_access(request: Request, status_code: int, started: float, request_id: str) -> None:
+    """One access-log line per request: method, path (no query string), status, duration, id."""
+    access_logger.info(
+        "request method=%s path=%s status=%s duration_ms=%.1f request_id=%s",
+        request.method,
+        request.url.path,
+        status_code,
+        (time.perf_counter() - started) * 1000,
+        request_id,
     )
 
 
@@ -126,6 +155,14 @@ async def _app_error_handler(request: Request, exc: Exception) -> JSONResponse:
     return response
 
 
+async def _pool_timeout_handler(request: Request, exc: Exception) -> JSONResponse:
+    """A pool had no free connection within its timeout: answer 503 instead of a generic 500."""
+    logger.warning("database pool timeout path=%s", request.url.path)
+    response = await _app_error_handler(request, ServiceBusy())
+    response.headers["Retry-After"] = "1"
+    return response
+
+
 async def _unhandled_exception_handler(request: Request, exc: Exception) -> JSONResponse:
     logger.error(
         "unhandled exception method=%s path=%s",
@@ -175,25 +212,8 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         openapi_url="/openapi.json" if docs else None,
     )
 
-    @app.middleware("http")
-    async def request_id_middleware(
-        request: Request, call_next: Callable[[Request], Awaitable[Response]]
-    ) -> Response:
-        request_id = request.headers.get(REQUEST_ID_HEADER) or uuid.uuid4().hex
-        request.state.request_id = request_id
-        started = time.perf_counter()
-        response = await call_next(request)
-        response.headers[REQUEST_ID_HEADER] = request_id
-        access_logger.info(
-            "request method=%s path=%s status=%s duration_ms=%.1f request_id=%s",
-            request.method,
-            request.url.path,
-            response.status_code,
-            (time.perf_counter() - started) * 1000,
-            request_id,
-        )
-        return response
-
+    # Registered before the request-id middleware on purpose: the middleware added last is the
+    # outermost, and it must see CORS preflight (OPTIONS) requests that CORSMiddleware answers itself.
     if cfg.cors_origins:
         app.add_middleware(
             CORSMiddleware,
@@ -202,9 +222,28 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             allow_headers=["*"],
         )
 
+    @app.middleware("http")
+    async def request_id_middleware(
+        request: Request, call_next: Callable[[Request], Awaitable[Response]]
+    ) -> Response:
+        request_id = resolve_request_id(request.headers.get(REQUEST_ID_HEADER))
+        request.state.request_id = request_id
+        started = time.perf_counter()
+        try:
+            response = await call_next(request)
+        except Exception:
+            # Unhandled: ServerErrorMiddleware (outside this one) answers with the 500 handler and
+            # re-raises to the server, so the request would otherwise leave no access-log line.
+            _log_access(request, status.HTTP_500_INTERNAL_SERVER_ERROR, started, request_id)
+            raise
+        response.headers[REQUEST_ID_HEADER] = request_id
+        _log_access(request, response.status_code, started, request_id)
+        return response
+
     app.add_exception_handler(StarletteHTTPException, _http_exception_handler)
     app.add_exception_handler(RequestValidationError, _validation_exception_handler)
     app.add_exception_handler(AppError, _app_error_handler)
+    app.add_exception_handler(PoolTimeoutError, _pool_timeout_handler)
     app.add_exception_handler(Exception, _unhandled_exception_handler)
 
     app.include_router(v1_api.router, prefix=cfg.api_v1_prefix)

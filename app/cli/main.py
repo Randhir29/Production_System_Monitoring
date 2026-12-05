@@ -146,8 +146,10 @@ def build_parser() -> argparse.ArgumentParser:
 def main(argv: Sequence[str] | None = None) -> int:
     args = build_parser().parse_args(argv)
     if args.command == "migrate-central-data":
-        report = asyncio.run(migrate_central_data(confirm=args.confirm), loop_factory=selector_loop_factory)
-        print(format_report(report))
+        migration = asyncio.run(
+            migrate_central_data(confirm=args.confirm), loop_factory=selector_loop_factory
+        )
+        print(format_report(migration))
         return 0
     if args.command == "create-admin":
         password = _read_password(args.password_stdin)
@@ -170,37 +172,37 @@ def main(argv: Sequence[str] | None = None) -> int:
         print(f"SERVICE_API_KEYS digest: {hash_token(key)}")
         return 0
     if args.command == "import-plant-connections":
-        report, parsed = asyncio.run(
+        plant_report, php_parsed = asyncio.run(
             import_plant_connections(args.php, confirm=args.confirm, create_missing=args.create_missing),
             loop_factory=selector_loop_factory,
         )
-        extra = [f"  skipped non-plant groups: {', '.join(parsed.skipped_groups) or '-'}"]
-        extra += [f"  problem: {m}" for m in parsed.problems]
-        print(format_import_report("import-plant-connections", report, extra))
+        extra = [f"  skipped non-plant groups: {', '.join(php_parsed.skipped_groups) or '-'}"]
+        extra += [f"  problem: {m}" for m in php_parsed.problems]
+        print(format_import_report("import-plant-connections", plant_report, extra))
         return 0
     if args.command == "import-carousel-config":
-        report, parsed = asyncio.run(
+        carousel_report, csv_parsed = asyncio.run(
             import_carousel_config(args.csv, confirm=args.confirm),
             loop_factory=selector_loop_factory,
         )
-        extra = [f"  skipped row: {m}" for m in parsed.problems]
-        extra += [f"  note: {m}" for m in parsed.warnings]
-        print(format_import_report("import-carousel-config", report, extra))
-        return 1 if parsed.problems else 0
+        extra = [f"  skipped row: {m}" for m in csv_parsed.problems]
+        extra += [f"  note: {m}" for m in csv_parsed.warnings]
+        print(format_import_report("import-carousel-config", carousel_report, extra))
+        return 1 if csv_parsed.problems else 0
     if args.command == "export-static-config":
-        _, parsed, unmatched, without = asyncio.run(
+        _, export_parsed, unmatched, without = asyncio.run(
             export_static_config(args.csv, args.output, confirm=args.confirm),
             loop_factory=selector_loop_factory,
         )
         mode = "WRITTEN to " + str(args.output) if args.confirm else "DRY RUN (file not written)"
         print(f"export-static-config: {mode}")
-        print(f"  carousels exported: {len(parsed.carousels) - len(unmatched)} rows matched")
+        print(f"  carousels exported: {len(export_parsed.carousels) - len(unmatched)} rows matched")
         for label, items in (("unmatched sap_id", unmatched), ("plants without carousel config", without)):
             if items:
                 print(f"  {label}: {', '.join(items)}")
-        for m in parsed.problems:
+        for m in export_parsed.problems:
             print(f"  skipped row: {m}")
-        return 1 if parsed.problems else 0
+        return 1 if export_parsed.problems else 0
     return 2
 
 

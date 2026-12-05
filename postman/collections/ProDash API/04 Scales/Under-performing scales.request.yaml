@@ -1,0 +1,38 @@
+$kind: http-request
+name: 'Under-performing scales'
+order: 1000
+method: GET
+url: '{{base_url}}/api/v1/plants/:plant/scales/under-performing?from_ts={{from_ts}}&to_ts={{to_ts}}&period_hours=0&row_count=10'
+description: |-
+  Debug steps:
+  1. Send the request and read the Console: every run logs `[DEBUG] METHOD path -> status in N ms | X-Request-ID=...`.
+  2. rows empty -> window has no data: widen window_hours or set period_hours; confirm with Plant connectivity.
+  3. 422 -> to_ts < from_ts, row_count outside 1..500, or bad plant.
+  4. Timestamps are epoch SECONDS here (tables use milliseconds).
+  5. Failures: copy X-Request-ID and search the server log for it.
+pathVariables:
+  - key: plant
+    value: '{{plant}}'
+    description: 'Plant short_name'
+queryParams:
+  - key: from_ts
+    value: '{{from_ts}}'
+    description: 'Epoch seconds (0 = unset)'
+  - key: to_ts
+    value: '{{to_ts}}'
+    description: 'Epoch seconds (0 = unset)'
+  - key: period_hours
+    value: '0'
+    description: 'Trailing hours when from/to unset; 0 = since local midnight'
+  - key: row_count
+    value: '10'
+    description: '1..500'
+scripts:
+  - type: afterResponse
+    language: text/javascript
+    code: |-
+      // Debug step 2 (this request): contract checks + request-specific diagnosis.
+      pm.test('status is 200', () => pm.response.to.have.status(200));
+      const j = pm.response.json();
+      pm.test('body has rows, meta', () => pm.expect(j).to.include.all.keys('rows', 'meta'));
+      console.log('[DEBUG] rows=' + j.rows.length + ' meta=' + JSON.stringify(j.meta));

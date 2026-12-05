@@ -1,0 +1,82 @@
+$kind: collection
+name: ProDash API
+description: |-
+  Every request logs a [DEBUG] line in the Postman Console and runs contract checks.
+  Start with 00 Health, then 01 Auth > Login, then 02 Plants > Plant connectivity.
+variables:
+  - key: base_url
+    value: 'http://localhost:8000'
+    description: 'API origin (override in the environment)'
+  - key: plant
+    value: 'kota'
+    description: 'Plant short_name from /plants'
+  - key: window_hours
+    value: '24'
+    description: 'Trailing window used to fill from_*/to_* variables'
+  - key: fixed_window
+    value: 'false'
+    description: 'true = keep from_*/to_* set by hand instead of recomputing'
+auth:
+  type: bearer
+  credentials:
+    - key: token
+      value: '{{access_token}}'
+scripts:
+  - type: http:beforeRequest
+    language: text/javascript
+    code: |-
+      // Debug step 0: build a time window and warn about missing auth before the request leaves.
+      const now = Date.now();
+      const hours = Number(pm.variables.get('window_hours') || 24);
+      if (pm.variables.get('fixed_window') !== 'true') {
+        const iso = (ms) => new Date(ms).toISOString();
+        const from = now - hours * 3600 * 1000;
+        pm.collectionVariables.set('from_ms', String(from));
+        pm.collectionVariables.set('to_ms', String(now));
+        pm.collectionVariables.set('from_ts', String(Math.floor(from / 1000)));
+        pm.collectionVariables.set('to_ts', String(Math.floor(now / 1000)));
+        pm.collectionVariables.set('from_date', iso(from).slice(0, 10));
+        pm.collectionVariables.set('to_date', iso(now).slice(0, 10));
+        pm.collectionVariables.set('from_dt', iso(from).slice(0, 16).replace('T', ' '));
+        pm.collectionVariables.set('to_dt', iso(now).slice(0, 16).replace('T', ' '));
+      }
+      const needsToken = pm.request.auth && pm.request.auth.type === 'bearer';
+      if (needsToken && !pm.variables.get('access_token')) {
+        console.warn('[DEBUG] access_token is empty. Run "01 Auth > Login" first (or set AUTH_ENABLED=false for local runs).');
+      }
+  - type: http:afterResponse
+    language: text/javascript
+    code: |-
+      // Debug step 1 (every request): one structured log line plus failure diagnosis.
+      const res = pm.response;
+      const rid = res.headers.get('X-Request-ID') || '(none)';
+      let body = null;
+      try { body = res.json(); } catch (e) { /* non-JSON body */ }
+      console.log(`[DEBUG] ${pm.request.method} ${pm.request.url.getPath()} -> ${res.code} ${res.status} in ${res.responseTime} ms | X-Request-ID=${rid} | ${res.size().body} bytes`);
+
+      pm.test('X-Request-ID header is echoed', () => pm.expect(res.headers.has('X-Request-ID')).to.be.true);
+
+      if (res.code >= 400) {
+        const err = body && body.error ? body.error : null;           // v1 envelope (agent.md 7.6)
+        const detail = body && body.detail ? body.detail : null;      // FastAPI 422 / legacy HTTPException
+        console.error(`[DEBUG] FAILED ${res.code}. Search the server log for request_id=${rid}`);
+        if (err) console.error(`[DEBUG] error.code=${err.code} message=${err.message} details=${JSON.stringify(err.details || {})}`);
+        if (Array.isArray(detail)) detail.forEach(d => console.error(`[DEBUG] 422 field ${(d.loc || []).join('.')}: ${d.msg}`));
+        const hints = {
+          401: 'Token missing/expired/invalid. Run Login (or Refresh), confirm JWT_SECRET_KEY matches the server that issued it.',
+          403: 'Authenticated but role not allowed. Read endpoints need viewer/officer/admin; mailer needs admin JWT or X-API-Key.',
+          404: 'Wrong path or LEGACY_API_ENABLED=false (legacy /prodash routes are not mounted).',
+          409: 'PLANT_CONFIG_INCOMPLETE: plant has no carousal_config in config/static_plant_config.yaml (D-06).',
+          422: 'Request validation failed: compare the field list above with the request params/body (plant must match PLANT_PATTERN).',
+          500: 'Unhandled error. Use X-Request-ID to find the traceback in the server log.',
+          503: res.headers.get('Retry-After') ? `SERVICE_BUSY: pool exhausted. Retry after ${res.headers.get('Retry-After')}s; check CENTRAL_DB_POOL_* / PLANT_MAX_CONCURRENCY.` : 'Dependency unavailable: check central DB / plant DB reachability and the plant row in the central plants table.'
+        };
+        if (hints[res.code]) console.error(`[DEBUG] hint: ${hints[res.code]}`);
+        if (err && err.code) console.error(`[DEBUG] see docs/runbook.md for error code ${err.code}`);
+      }
+
+      // Legacy routes answer 200 with a failure marker instead of an HTTP error: surface it.
+      if (res.code === 200 && body && typeof body === 'object' && !Array.isArray(body)) {
+        if (body.exception_type) console.error(`[DEBUG] legacy DB failure marker: exception_type=${body.exception_type} (plant DB unreachable or query failed)`);
+        if (body.status === 'failure') console.error(`[DEBUG] legacy failure payload: ${JSON.stringify(body).slice(0, 300)}`);
+      }

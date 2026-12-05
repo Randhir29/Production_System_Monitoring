@@ -1,0 +1,20 @@
+$kind: http-request
+name: 'Current user'
+order: 3000
+method: GET
+url: '{{base_url}}/api/v1/auth/me'
+description: |-
+  Debug steps:
+  1. Send the request and read the Console: every run logs `[DEBUG] METHOD path -> status in N ms | X-Request-ID=...`.
+  2. 401 -> access token missing/expired: run Refresh token or Login.
+  3. Use the printed roles to explain a 403 on other endpoints (viewer/officer/admin).
+  4. Failures: copy X-Request-ID and search the server log for it.
+scripts:
+  - type: afterResponse
+    language: text/javascript
+    code: |-
+      // Debug step 2 (this request): contract checks + request-specific diagnosis.
+      pm.test('status is 200', () => pm.response.to.have.status(200));
+      const j = pm.response.json();
+      pm.test('profile has roles', () => pm.expect(j).to.have.property('roles'));
+      console.log('[DEBUG] roles=' + JSON.stringify(j.roles));

@@ -1,0 +1,19 @@
+$kind: http-request
+name: 'Plant name'
+order: 1000
+method: GET
+url: '{{base_url}}/api/v1/meta/plant-name'
+description: |-
+  Debug steps:
+  1. Send the request and read the Console: every run logs `[DEBUG] METHOD path -> status in N ms | X-Request-ID=...`.
+  2. Value comes from settings (env). Wrong value -> check the server .env, not the database.
+  3. Failures: copy X-Request-ID and search the server log for it.
+auth:
+  type: noauth
+scripts:
+  - type: afterResponse
+    language: text/javascript
+    code: |-
+      // Debug step 2 (this request): contract checks + request-specific diagnosis.
+      pm.test('status is 200', () => pm.response.to.have.status(200));
+      console.log('[DEBUG] plant-name: ' + pm.response.text().slice(0, 200));

@@ -1,0 +1,37 @@
+name: ProDash Local
+values:
+  - key: base_url
+    value: 'http://localhost:8000'
+    enabled: true
+    type: default
+    description: 'API origin'
+  - key: plant
+    value: 'kota'
+    enabled: true
+    type: default
+    description: 'Plant short_name'
+  - key: username
+    value: ''
+    enabled: true
+    type: default
+    description: 'Login username or email'
+  - key: password
+    value: ''
+    enabled: true
+    type: secret
+    description: 'Login password'
+  - key: service_api_key
+    value: ''
+    enabled: true
+    type: secret
+    description: 'X-API-Key for the mailer feed'
+  - key: access_token
+    value: ''
+    enabled: true
+    type: secret
+    description: 'Filled by Login/Refresh'
+  - key: refresh_token
+    value: ''
+    enabled: true
+    type: secret
+    description: 'Filled by Login/Refresh'

@@ -1,0 +1,26 @@
+$kind: http-request
+name: 'Legacy performance report V2 alias (E26)'
+order: 16000
+method: POST
+url: '{{base_url}}/prodash/getPerformanceReportV2Test2'
+description: |-
+  Debug steps:
+  1. Send the request and read the Console: every run logs `[DEBUG] METHOD path -> status in N ms | X-Request-ID=...`.
+  2. 409 -> PLANT_CONFIG_INCOMPLETE (D-06). 500 -> generic by design for plant errors (D-19): use X-Request-ID to find the real cause in the server log.
+  3. from/to are dates YYYY-MM-DD.
+  4. Failures: copy X-Request-ID and search the server log for it.
+body:
+  type: urlencoded
+  content:
+    - key: plant
+      value: '{{plant}}'
+    - key: from
+      value: '{{from_date}}'
+    - key: to
+      value: '{{to_date}}'
+scripts:
+  - type: afterResponse
+    language: text/javascript
+    code: |-
+      // Debug step 2 (this request): contract checks + request-specific diagnosis.
+      pm.test('status is 200 or 409 or 500', () => pm.expect([200, 409, 500]).to.include(pm.response.code));

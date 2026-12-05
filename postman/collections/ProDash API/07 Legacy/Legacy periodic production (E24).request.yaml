@@ -1,0 +1,31 @@
+$kind: http-request
+name: 'Legacy periodic production (E24)'
+order: 13000
+method: POST
+url: '{{base_url}}/prodash/getHourlyProductionTableData'
+description: |-
+  Debug steps:
+  1. Send the request and read the Console: every run logs `[DEBUG] METHOD path -> status in N ms | X-Request-ID=...`.
+  2. interval is minutes 1..1440 (default 60); from/to epoch ms.
+  3. Failures: copy X-Request-ID and search the server log for it.
+body:
+  type: urlencoded
+  content:
+    - key: plant
+      value: '{{plant}}'
+    - key: from
+      value: '{{from_ms}}'
+    - key: to
+      value: '{{to_ms}}'
+    - key: interval
+      value: '60'
+auth:
+  type: noauth
+scripts:
+  - type: afterResponse
+    language: text/javascript
+    code: |-
+      // Debug step 2 (this request): contract checks + request-specific diagnosis.
+      pm.test('status is 200', () => pm.response.to.have.status(200));
+      const j = pm.response.json();
+      pm.test('status field present', () => pm.expect(j).to.have.property('status'));

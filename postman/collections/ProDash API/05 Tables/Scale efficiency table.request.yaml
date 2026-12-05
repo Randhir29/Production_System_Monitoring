@@ -1,0 +1,32 @@
+$kind: http-request
+name: 'Scale efficiency table'
+order: 1000
+method: GET
+url: '{{base_url}}/api/v1/plants/:plant/tables/scale-efficiency?from_ms={{from_ms}}&to_ms={{to_ms}}&carousel=0'
+description: |-
+  Debug steps:
+  1. Send the request and read the Console: every run logs `[DEBUG] METHOD path -> status in N ms | X-Request-ID=...`.
+  2. Plants with no carousal_config are treated as unconfigured -> empty/failed result (agent.md 5.5.2).
+  3. carousel: 0 = both, 1 or 2. 422 -> to_ms < from_ms (milliseconds, not seconds).
+  4. Failures: copy X-Request-ID and search the server log for it.
+pathVariables:
+  - key: plant
+    value: '{{plant}}'
+    description: 'Plant short_name'
+queryParams:
+  - key: from_ms
+    value: '{{from_ms}}'
+    description: 'Epoch milliseconds'
+  - key: to_ms
+    value: '{{to_ms}}'
+    description: 'Epoch milliseconds'
+  - key: carousel
+    value: '0'
+    description: '0 = both, 1 or 2'
+scripts:
+  - type: afterResponse
+    language: text/javascript
+    code: |-
+      // Debug step 2 (this request): contract checks + request-specific diagnosis.
+      pm.test('status is 200', () => pm.response.to.have.status(200));
+      console.log('[DEBUG] ' + pm.response.text().slice(0, 300));

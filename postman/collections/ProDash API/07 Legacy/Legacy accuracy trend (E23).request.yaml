@@ -1,0 +1,34 @@
+$kind: http-request
+name: 'Legacy accuracy trend (E23)'
+order: 12000
+method: POST
+url: '{{base_url}}/prodash/getAccuracyTrend'
+description: |-
+  Debug steps:
+  1. Send the request and read the Console: every run logs `[DEBUG] METHOD path -> status in N ms | X-Request-ID=...`.
+  2. from/to must be `YYYY-MM-DD HH:MM[:SS]` (or with T) else 422.
+  3. data:null means no rows.
+  4. Failures: copy X-Request-ID and search the server log for it.
+body:
+  type: urlencoded
+  content:
+    - key: plant
+      value: '{{plant}}'
+    - key: from
+      value: '{{from_dt}}'
+    - key: to
+      value: '{{to_dt}}'
+    - key: carousal
+      value: '1'
+    - key: cylType
+      value: '1'
+auth:
+  type: noauth
+scripts:
+  - type: afterResponse
+    language: text/javascript
+    code: |-
+      // Debug step 2 (this request): contract checks + request-specific diagnosis.
+      pm.test('status is 200', () => pm.response.to.have.status(200));
+      const j = pm.response.json();
+      pm.test('status field present', () => pm.expect(j).to.have.property('status'));

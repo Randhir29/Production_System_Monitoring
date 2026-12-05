@@ -962,6 +962,7 @@ api (routers)  →  services  →  repositories  →  db engines
 * A session per request via `async_sessionmaker(expire_on_commit=False)`.
 * Alembic owns its schema.
 * When the central DB is MySQL, `aiomysql` returns `TIME` columns as `timedelta`. Normalise every time value to a zero-padded `"HH:MM:SS"` string in the repository.
+* **Release before plant I/O (P2-02):** a finished central read keeps its pooled connection until the transaction ends, and the session lives for the whole request. `PlantAccess` therefore ends the central read transaction (`release_central`, wired to `session.rollback` in `api/deps.py`) right after resolving the plant credentials and before any plant query, including the gap-function bootstrap. The session stays usable and takes a new connection if the request reads the central DB again. This is safe because services use `PlantAccess` only for reads on that session; a caller with pending central writes must not use it. Pool exhaustion answers 503 `SERVICE_BUSY` (§7.6).
 
 **Plant DBs** (`db/plant_registry.py`):
 
@@ -979,7 +980,13 @@ api (routers)  →  services  →  repositories  →  db engines
    * If permission is denied, log a WARNING and continue if the functions already exist.
    * Otherwise raise `PlantFunctionsUnavailable`.
 7. An unknown plant raises `PlantNotFound`. In legacy this surfaced as a DatabaseException.
-8. **Connection or OS errors** (`OperationalError`, `asyncio.TimeoutError`) raise `PlantUnreachable(plant)`. **SQL errors** (`ProgrammingError`/`DataError`) raise `PlantQueryError`. Both carry the plant short_name and never include the DSN.
+8. **Connection or OS errors** (`OperationalError`, `asyncio.TimeoutError`) raise `PlantUnreachable(plant)`. **SQL errors** (`ProgrammingError`/`DataError`) raise `PlantQueryError`. Both carry the plant short_name and never include the DSN. Two cases are told apart by SQLSTATE because the driver files them under misleading classes (H-1): `57014` (statement timeout, an `OperationalError`) is `PlantQueryError` with `details.reason = "timeout"`, not `PlantUnreachable`, since the plant answered; `25006` (a write on the read-only session, an `InternalError`) is a `PlantQueryError` logged at ERROR as a read-only violation. `InternalError` as a class is now mapped to `PlantQueryError` too. Public code and HTTP status (502 `PLANT_QUERY_FAILED`) are unchanged; only the fixed `reason` detail is new. Verified with controlled driver-exception objects only, not against a real PostgreSQL.
+
+**Credential rotation (P2-04).** The cache key stays `(host, port, dbname, user)`; each entry also stores a keyed one-way fingerprint of the password it was built with (random per-process key, memory only, never logged). `PlantAccess` reads the plant row on every request, so a changed password shows up as a different fingerprint on the next request for that plant. `PlantDatabases._acquire_entry` then replaces the entry under the cache lock, so no new request can receive the old engine. The old engine is not disposed under a live request: every entry counts its users (a lease taken under the same lock), and a retired entry (replaced, TTL/LRU-evicted or invalidated) is disposed immediately if idle, otherwise when its last user finishes (or at shutdown, which disposes every engine, retired ones included). Cancellation safety (R-01): all cache and lease changes happen under the lock with no `await` in between; disposal runs outside the lock and is shielded, so a cancelled request can neither strand an engine nor lose its lease (the lease is given back before the cancellation propagates). Each engine is disposed once. Disposal tasks are tracked with strong references, and shutdown (`dispose()`) waits for all of them, including ones left running by a cancelled request (L-1). One engine's failure never stops the rest of a batch (L-2): `SQLAlchemyError` and `OSError` from `dispose()` are logged as warnings and count as disposed; any other exception is logged as an error (exception type, host and database only) and the engine is kept in a failed set, retried once at shutdown and counted in `undisposed_engines` if it still fails. Limits:
+* Detection happens on a later request, not at the moment the central row changes. The cache is process-local, so each replica notices separately. Credential updates (CLI imports, manual SQL) run outside the API process and cannot call `invalidate()`, which currently has no caller.
+* During a rotation the old and new engines each have their own `PLANT_MAX_CONCURRENCY` semaphore, so concurrency for that plant can briefly exceed the limit.
+* A change of host, database or user creates a separate entry; the old one idles until TTL or LRU removes it.
+* Verified with fake and never-connected engines only. Real MySQL (`aiomysql`), real plant PostgreSQL and the 55-plant workload are not verified.
 
 ### 7.5 Configuration (`core/config.py`, pydantic-settings)
 
@@ -991,6 +998,7 @@ api (routers)  →  services  →  repositories  →  db engines
 | `LEGACY_API_ENABLED` / `LEGACY_PREFIX` | `true` / `/prodash` | |
 | `TIMEZONE` | `Asia/Kolkata` | Used by all PHP-equivalent date handling. |
 | `CENTRAL_DATABASE_URL` | — | `postgresql+psycopg://…` or `mysql+aiomysql://…` |
+| `CENTRAL_DB_POOL_TIMEOUT_S` | `10` | Seconds a request waits for a free central connection; on expiry the API answers 503 `SERVICE_BUSY` (§7.6). Central engine only (R-03). |
 | `LEGACY_MYSQL_URL` | optional | Source for `migrate-central-data`. |
 | `PLANT_DB_PORT` | `5432` | |
 | `PLANT_DB_POOL_SIZE`, `PLANT_DB_MAX_OVERFLOW` | `2`, `3` | |
@@ -1021,9 +1029,12 @@ The `AppError` hierarchy is defined in `core/errors.py`:
 | `PlantConfigMissing` (no carousels or breaks needed) | 409 | `PLANT_CONFIG_INCOMPLETE` |
 | `PlantUnreachable` | 502 | `PLANT_UNREACHABLE` |
 | `PlantQueryError` | 502 | `PLANT_QUERY_FAILED` |
+| `ServiceBusy` (a central or plant DB connection pool had no free connection within its timeout) | 503 | `SERVICE_BUSY` |
 | `ComputationError` (zero division in legacy crash paths, D-05) | 200 with guarded value **or** 422, depending on the §11 decision | `COMPUTATION_UNDEFINED` |
 | `AuthError` / `PermissionDenied` | 401 / 403 | `UNAUTHENTICATED` / `FORBIDDEN` |
 | Unhandled | 500 | `INTERNAL_ERROR` (generic message; details only in logs) |
+
+`SERVICE_BUSY` answers with the same envelope plus a `Retry-After: 1` header (seconds). It is raised by the global handler for SQLAlchemy's pool `TimeoutError` (`app/main.py`), never by services. The v1 routers that use the central DB declare it in OpenAPI as a 503 with the `ErrorEnvelope` schema (`app/schemas/errors.py`).
 
 The v1 error envelope is:
 
@@ -1046,8 +1057,8 @@ The legacy router reproduces the PHP payloads:
 
 * Configure stdlib `logging.config.dictConfig` once in the `lifespan` handler.
 * Use a JSON formatter with the fields `ts, level, logger, msg, request_id, plant, path, method, status, duration_ms`.
-* Request-id middleware takes `X-Request-ID` or generates a uuid4, stores it in a contextvar and echoes it in the response header.
-* Write an access log line per request at INFO. Log plant query timings at DEBUG (statement name and duration, never parameters containing credentials).
+* Request-id middleware takes `X-Request-ID` or generates a uuid4, stores it in a contextvar and echoes it in the response header. A client value is accepted only if it matches `^[A-Za-z0-9._-]{1,64}$` (P2-05); anything else (empty, too long, whitespace, control characters, other punctuation or non-ASCII) is replaced by a generated id and never echoed or logged. The middleware is the outermost user middleware (CORS is registered before it), so CORS preflight (`OPTIONS`) requests, which `CORSMiddleware` answers itself, also get the id header and an access-log line (R-02).
+* Write an access log line per request at INFO. An unhandled exception also gets exactly one line, with status 500 (P2-06): the middleware logs it and re-raises, and the outer `ServerErrorMiddleware` then sends the 500 envelope. The server's own access log (`uvicorn.access`) is separate and not controlled here. Log plant query timings at DEBUG (statement name and duration, never parameters containing credentials).
 * Log at WARNING for: legacy crash-path guards triggered (D-05/D-06), PL/pgSQL bootstrap failures, slow queries (> `SLOW_QUERY_MS`, default 5000).
 * Logger names follow `prodash.<layer>.<module>`. No `print` anywhere: the legacy `print_r` and echo debugging must not be ported.
 
@@ -1074,6 +1085,8 @@ The legacy router reproduces the PHP payloads:
   * `POST /auth/login` takes `{username_or_email, password}` and returns `{access_token, refresh_token, token_type: "bearer", expires_in}`.
   * Reject users who are inactive, banned or soft-deleted.
   * Rate-limit failed logins per account (lockout counter in the DB).
+    * **Atomic counting (P2-01):** the failure count is incremented inside the database (`UserRepository.record_failed_login`: `count = count + 1`, then a second UPDATE that sets `locked_until` once the count reaches `LOGIN_MAX_ATTEMPTS`), never read in Python and written back, so parallel guesses are all counted. The count is assigned before `locked_until` because MySQL's `SET` sees columns it has already assigned. Verified on SQLite only; real MySQL concurrency is not verified. A successful login still resets the counter with a separate write, so a failure racing with that reset can be lost (open issue).
+    * **Off the event loop (P2-01):** bcrypt verification, including the dummy check for unknown or locked accounts, and the rehash after a legacy login run in a worker thread (`asyncio.to_thread` in `AuthService`), so a ~100-350 ms bcrypt call no longer stalls other requests (§8.1).
 * **Guards (`api/deps.py`):** `require_user`, `require_roles("admin")`.
   * All read endpoints need `viewer`, `officer` or `admin` when `AUTH_ENABLED`.
   * E27 (the mailer feed) accepts either a service API key (`X-API-Key`, compared in constant time against hashed keys) or an admin JWT.

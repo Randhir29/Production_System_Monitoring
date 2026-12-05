@@ -1,0 +1,29 @@
+$kind: http-request
+name: 'Performance report V2'
+order: 2000
+method: GET
+url: '{{base_url}}/api/v1/plants/:plant/reports/performance-v2?from_date={{from_date}}&to_date={{to_date}}'
+description: |-
+  Debug steps:
+  1. Send the request and read the Console: every run logs `[DEBUG] METHOD path -> status in N ms | X-Request-ID=...`.
+  2. 409 PLANT_CONFIG_INCOMPLETE is the expected answer for plants missing carousal_config (D-06) - not a server bug.
+  3. from_date/to_date are dates YYYY-MM-DD.
+  4. Failures: copy X-Request-ID and search the server log for it.
+pathVariables:
+  - key: plant
+    value: '{{plant}}'
+    description: 'Plant short_name'
+queryParams:
+  - key: from_date
+    value: '{{from_date}}'
+    description: 'YYYY-MM-DD'
+  - key: to_date
+    value: '{{to_date}}'
+    description: 'YYYY-MM-DD'
+scripts:
+  - type: afterResponse
+    language: text/javascript
+    code: |-
+      // Debug step 2 (this request): contract checks + request-specific diagnosis.
+      pm.test('status is 200 or 409', () => pm.expect([200, 409]).to.include(pm.response.code));
+      if (pm.response.code === 409) console.error('[DEBUG] plant has no carousal_config: add it to config/static_plant_config.yaml (D-06).');

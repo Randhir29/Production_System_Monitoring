@@ -1,0 +1,18 @@
+$kind: http-request
+name: 'List registered plants'
+order: 2000
+method: GET
+url: '{{base_url}}/api/v1/plants/registry'
+description: |-
+  Debug steps:
+  1. Send the request and read the Console: every run logs `[DEBUG] METHOD path -> status in N ms | X-Request-ID=...`.
+  2. Reads the central `plants` table. Compare with List static plants: a static plant missing here has no DB host/credentials.
+  3. 503 -> central DB unreachable.
+  4. Failures: copy X-Request-ID and search the server log for it.
+scripts:
+  - type: afterResponse
+    language: text/javascript
+    code: |-
+      // Debug step 2 (this request): contract checks + request-specific diagnosis.
+      pm.test('status is 200', () => pm.response.to.have.status(200));
+      console.log('[DEBUG] registry: ' + pm.response.text().slice(0, 300));

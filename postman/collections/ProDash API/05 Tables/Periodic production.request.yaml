@@ -1,0 +1,31 @@
+$kind: http-request
+name: 'Periodic production'
+order: 4000
+method: GET
+url: '{{base_url}}/api/v1/plants/:plant/tables/periodic-production?from_ms={{from_ms}}&to_ms={{to_ms}}&interval_min=60'
+description: |-
+  Debug steps:
+  1. Send the request and read the Console: every run logs `[DEBUG] METHOD path -> status in N ms | X-Request-ID=...`.
+  2. interval_min 1..1440 (default 60). 422 -> out of range or to_ms < from_ms.
+  3. Failures: copy X-Request-ID and search the server log for it.
+pathVariables:
+  - key: plant
+    value: '{{plant}}'
+    description: 'Plant short_name'
+queryParams:
+  - key: from_ms
+    value: '{{from_ms}}'
+    description: 'Epoch milliseconds'
+  - key: to_ms
+    value: '{{to_ms}}'
+    description: 'Epoch milliseconds'
+  - key: interval_min
+    value: '60'
+    description: '1..1440'
+scripts:
+  - type: afterResponse
+    language: text/javascript
+    code: |-
+      // Debug step 2 (this request): contract checks + request-specific diagnosis.
+      pm.test('status is 200', () => pm.response.to.have.status(200));
+      console.log('[DEBUG] ' + pm.response.text().slice(0, 300));

@@ -50,8 +50,17 @@ class PlantQueryError(AppError):
     code = "PLANT_QUERY_FAILED"
     message = "Plant query failed"
 
-    def __init__(self, plant: str) -> None:
-        super().__init__(plant=plant)
+    def __init__(self, plant: str, **details: str) -> None:
+        """``details`` are safe, fixed strings only (for example ``reason="timeout"``)."""
+        super().__init__(plant=plant, **details)
+
+
+class ServiceBusy(AppError):
+    """A database connection pool had no free connection in time (503, retry shortly)."""
+
+    http_status = 503
+    code = "SERVICE_BUSY"
+    message = "The service is busy, please retry shortly"
 
 
 class AuthError(AppError):

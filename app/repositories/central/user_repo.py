@@ -5,7 +5,7 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 from datetime import datetime
 
-from sqlalchemy import func, or_, select, update
+from sqlalchemy import and_, case, func, null, or_, select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.models import RefreshToken, Role, User, UserRole
@@ -87,6 +87,43 @@ class UserRepository:
             .where(User.id == user_id)
             .values(failed_login_count=failed_count, locked_until=locked_until)
         )
+
+    async def record_failed_login(
+        self, user_id: int, now: datetime, max_attempts: int, lock_until: datetime
+    ) -> int:
+        """Count one failed login atomically and lock the account once the limit is reached.
+
+        The increment happens inside the database (``count = count + 1``), never as "read the
+        count in Python, then write count + 1", so parallel failures cannot overwrite each other.
+        An expired lock restarts the count at 1. The row lock taken by the first UPDATE is held
+        until the caller commits, so the lock UPDATE and the read-back see this attempt's count.
+        MySQL's ``SET`` sees columns it has already assigned, PostgreSQL/SQLite use the old
+        values. The count's expression reads ``locked_until``, so it is assigned first; then
+        both databases give the same result. The threshold lock is a second statement for the
+        same reason (it must read the new count).
+
+        Returns the failure count after this attempt.
+        """
+        stale_lock = and_(User.locked_until.is_not(None), User.locked_until <= now)
+        await self._session.execute(
+            update(User)
+            .where(User.id == user_id)
+            .ordered_values(
+                (User.failed_login_count, case((stale_lock, 1), else_=User.failed_login_count + 1)),
+                (User.locked_until, case((stale_lock, null()), else_=User.locked_until)),
+            )
+            .execution_options(synchronize_session=False)
+        )
+        await self._session.execute(
+            update(User)
+            .where(User.id == user_id, User.failed_login_count >= max_attempts)
+            .values(locked_until=lock_until)
+            .execution_options(synchronize_session=False)
+        )
+        count = (
+            await self._session.execute(select(User.failed_login_count).where(User.id == user_id))
+        ).scalar_one_or_none()
+        return int(count or 0)
 
     async def set_password_hash(self, user_id: int, password_hash: str, now: datetime) -> None:
         await self._session.execute(

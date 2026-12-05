@@ -1,0 +1,39 @@
+$kind: http-request
+name: 'Legacy getInaccurateScales (E20)'
+order: 9000
+method: GET
+url: '{{base_url}}/prodash/getInaccurateScales/:plant/:rowCount/:period/:from_ts/:to_ts'
+description: |-
+  Debug steps:
+  1. Send the request and read the Console: every run logs `[DEBUG] METHOD path -> status in N ms | X-Request-ID=...`.
+  2. exception_type present -> plant DB error hidden behind 200 (legacy contract). Run Plant connectivity.
+  3. All five path segments are integers except plant: rowCount 0 -> default; period 0 -> since midnight.
+  4. Times are epoch seconds.
+  5. Failures: copy X-Request-ID and search the server log for it.
+pathVariables:
+  - key: plant
+    value: '{{plant}}'
+    description: 'Plant short_name'
+  - key: rowCount
+    value: '5'
+    description: '0 = default'
+  - key: period
+    value: '0'
+    description: 'Trailing hours; 0 = since midnight'
+  - key: from_ts
+    value: '{{from_ts}}'
+    description: 'Epoch seconds'
+  - key: to_ts
+    value: '{{to_ts}}'
+    description: 'Epoch seconds'
+auth:
+  type: noauth
+scripts:
+  - type: afterResponse
+    language: text/javascript
+    code: |-
+      // Debug step 2 (this request): contract checks + request-specific diagnosis.
+      pm.test('status is 200', () => pm.response.to.have.status(200));
+      const j = pm.response.json();
+      pm.test('no DatabaseException marker', () => pm.expect(j).to.not.have.property('exception_type'));
+      pm.test('rows and meta present', () => pm.expect(j).to.include.all.keys('rows', 'meta'));

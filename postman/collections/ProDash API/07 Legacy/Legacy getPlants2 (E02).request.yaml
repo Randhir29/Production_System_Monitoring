@@ -1,0 +1,19 @@
+$kind: http-request
+name: 'Legacy getPlants2 (E02)'
+order: 2000
+method: GET
+url: '{{base_url}}/prodash/getPlants2'
+description: |-
+  Debug steps:
+  1. Send the request and read the Console: every run logs `[DEBUG] METHOD path -> status in N ms | X-Request-ID=...`.
+  2. Compare with v1 registry endpoint.
+  3. Failures: copy X-Request-ID and search the server log for it.
+auth:
+  type: noauth
+scripts:
+  - type: afterResponse
+    language: text/javascript
+    code: |-
+      // Debug step 2 (this request): contract checks + request-specific diagnosis.
+      pm.test('status is 200', () => pm.response.to.have.status(200));
+      console.log('[DEBUG] ' + pm.response.text().slice(0, 300));
