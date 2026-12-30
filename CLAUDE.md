@@ -1,107 +1,123 @@
-```markdown
-# CLAUDE.md — ProDash FastAPI Backend
+# CLAUDE.md — ProDash
 
 ## Prime directive
-Read `agent.md` fully before writing any code. It is the single source of
-truth for business rules, API contracts, legacy defects, and conventions.
+
+Read `agent.md` before writing any code. It is the single source of truth for business rules, schema,
+APIs, permissions and phases. If code and `agent.md` differ, `agent.md` is right. If something is not
+specified, do not guess: make it an admin setting with no value, and ask.
+
+## What ProDash is
+
+Production analytics, head-timer alerts, ticketing and spares for HPCL LPG bottling plants
+(about 60 plants, about 2,500 records per hour each, about 10,000 users).
+A sync worker copies new plant rows to a central database. Users see central data only.
 
 ## Stack
-- Python 3.12
-- FastAPI + Pydantic v2
-- SQLAlchemy 2.x async (mysql+aiomysql for central DB, psycopg for plant DBs)
-- Alembic for central-DB migrations (plant DBs are read-only, no migrations)
-- JWT (python-jose), passlib[bcrypt] for auth
-- pytest + pytest-asyncio for tests
-- pydantic-settings for config
 
-## Project layout (target)
+- **Front end:** React, TypeScript, Vite, Ant Design, Apache ECharts, Zustand, Playwright
+- **Back end:** Python 3.12, FastAPI, Pydantic v2, pydantic-settings, SQLAlchemy 2.x async, Alembic,
+  argon2-cffi, Pytest
+- **Data:** PostgreSQL (central database), Redis (cache, locks, rate limits, single-flight)
+- **Plant drivers, read-only, sync worker only:** psycopg (PostgreSQL plants), aiomysql (MySQL plants)
+- **Operations:** Docker Compose on one server, Prometheus, Grafana, Sentry, JSON logs, GitHub Actions
 
-prodash-api/  
-├── app/  
-│ ├── core/ # config, db engine factory, security helpers  
-│ ├── models/ # SQLAlchemy ORM models (central DB only)  
-│ ├── schemas/ # Pydantic request/response models  
-│ ├── services/ # business logic (pure functions, no HTTP concerns)  
-│ ├── repositories/ # SQL queries (central DB and plant DB)  
-│ ├── api/  
-│ │ ├── v1/ # clean typed router (/api/v1/...)  
-│ │ └── legacy/ # parity router (/prodash/...) for transition testing  
-│ └── main.py  
-├── tests/  
-│ ├── unit/  
-│ └── parity/ # compare legacy PHP output vs new Python output  
-├── alembic/  
-├── agent.md  
-├── CLAUDE.md  
-├── pyproject.toml  
-└── .env.example
+## Repository
 
+```
+prodash-backend/
+├── app/                 # API: core/, modules/<name>/{api,schemas,service,queries,models,rules}.py, legacy/
+├── migrations/          # Alembic, central database only
+├── prodash-sync/        # sync worker: cycle.py, jobs.py, adapters/{kosan_old,kosan_new,mysql_old}.py
+├── prodash-frontend/    # React app and e2e/
+├── tests/               # unit/, integration/, fixtures/
+├── deploy/              # Compose files, Dockerfiles, prodash.toml, prometheus/, grafana/
+└── .github/workflows/   # ci.yml, release.yml
+```
 
-## Critical rules (never break these)
-- Business logic lives in `services/` only. Routers call services, never SQL.
-- Plant DBs are READ-ONLY. No INSERT/UPDATE/DELETE against plant connections.
-- PHP numeric compatibility: use `php_round()` (Decimal ROUND_HALF_UP), not Python built-in `round()`.
-- Password hash: bcrypt(base64(sha384(password))) — see agent.md §7.8.
-- SQL: always use bound parameters. No f-string SQL.
-- Preserve all legacy defects (D-01..D-27) unless agent.md §11 says otherwise.
-- Log every plant DB connection attempt with latency.
+Full tree: agent.md §2.4.
 
-## Environment variables (never hardcode)
-All secrets come from `.env` (gitignored). Use `.env.example` with placeholder values only.
+## Rules you must never break
 
-## Definition of done (per feature)
-1. Service layer function with full type annotations
-2. Unit test (mocked DB)
-3. Parity test comparing output to PHP baseline (where possible)
-4. OpenAPI doc strings on every route
-5. No linting errors (`ruff check .`)
+1. **Plant databases are read-only.** SELECT only. No DDL, no functions, no writes, no migrations.
+2. **Users never reach a plant database.** Only the sync worker connects to plants. More users must not
+   cause more plant queries.
+3. **The sync worker is a separate container.** Never run it, or any background job, in Uvicorn.
+4. **One adapter per schema variant** (`kosan_old`, `kosan_new`, `mysql_old`), each with its own code
+   lists from agent.md §4. Never share or mix codes.
+5. **Bound parameters only.** Never put a value into SQL text.
+6. **No secrets, IP addresses or user names** in code, tests, logs, documents or commits. Use the
+   environment variable names of agent.md §17.2. Plant passwords are Fernet-encrypted.
+7. **`AUTH_MODE=local` never runs in production.** The app must refuse to start.
+   Both modes share the same tokens and RBAC.
+8. **The central database is PostgreSQL.** No other central database is supported.
+9. **Plant key = `sap_id`.** No short names.
+10. **Use `php_round()`** (half away from zero) for business rounding, never `round()`.
+11. **Every endpoint checks permission and scope on the server.** Hiding a menu is not a check.
+12. **Do not invent business values or codes.** Codes marked "pending OEM" (agent.md §4.7) stay marked until
+    the OEM list arrives.
 
-## Engineering Workflow and Obsidian Knowledge Management
+## Coding style
 
-### Before Starting Work
+- Write the simplest production-quality Python that works.
+- Loosely coupled modular monolith. No unnecessary classes, wrappers or design patterns.
+- One clear purpose per module and per function. Full type hints.
+- Modules talk only through service functions, never through each other's tables.
+- Routers validate, check permission and call one service function. No SQL and no calculations there.
+- Calculations live in `rules.py`: no database, no web code.
+- No `print`, no commented-out code, no bare `except`.
+- `/prodash` is a thin, transitional router, to be removed later. Do not add features to it.
 
-- Read `agent.md` fully and follow its business rules.
-- Review `docs/development/EXECUTION-ROADMAP.md` for the current execution phase.
-- Inspect Git branch, working-tree status, recent changes, and relevant tests before modifying files.
-- Verify the actual repository structure and current implementation before assuming anything about the code.
-- Review relevant Obsidian notes using the configured MCP integration when available.
+## How to work
 
-### Development Workflow
+1. Build phase by phase, in the order of agent.md §21. Do not start a phase before the owner has
+   accepted the previous one.
+2. Before coding, look at the branch, the working tree and the existing code. State the goal, files,
+   risks and exit criteria in a few lines.
+3. One feature per pull request: migration, service, API, screen and tests together.
+4. A changed rule is updated in `agent.md` in the same pull request.
+5. Work out expected test values by hand from agent.md §8. Never copy program output or screenshot
+   numbers into a test.
+6. Report what was really run and what happened. Never claim a test or connection that you did not see
+   succeed. Do not skip or weaken a failing test.
+7. Never change production data or run a destructive command without clear permission.
+8. At the end of a phase, report: work done, files, tests with results, open points, next step.
+   Then stop and wait for approval.
 
-- Execute the roadmap one phase at a time.
-- Before significant implementation, explain the objective, affected files, proposed changes, risks, and acceptance criteria.
-- Preserve existing business logic, approved API contracts, and legacy behavior.
-- Do not begin frontend development until backend testing, schema discovery, analytics requirements, and frontend scope have been reviewed and approved.
-- Never modify production data or execute destructive operations without explicit authorization.
-- Keep plant database connections read-only.
-- Do not replace existing implementations merely to match the proposed project layout.
+## Definition of Done
 
-### Testing and Evidence
+- [ ] Types complete; `ruff` and `mypy` clean
+- [ ] Unit tests, and integration tests on the PostgreSQL and MySQL plant fixtures
+- [ ] Allowed and refused tests for permission and scope
+- [ ] Migration runs up, down and up
+- [ ] OpenAPI documentation with rule number and error codes
+- [ ] Metrics and JSON logs for new jobs, errors and slow paths
+- [ ] `agent.md` updated
 
-- Report actual commands executed, test results, failures, and limitations.
-- Never claim that a test, database connection, or integration succeeded without evidence.
-- Investigate failures instead of silently skipping, suppressing, or weakening tests.
-- Distinguish verified facts, assumptions, proposed changes, and unresolved blockers.
+Full list: agent.md §23.
 
-### Obsidian Knowledge Management
+## Commands
 
-- Reuse the existing Obsidian vault and MCP integration.
-- Verify MCP connectivity and the approved vault location before attempting operations.
-- Record meaningful architecture explanations, data dictionaries, SQL explanations, analytics definitions, testing evidence, decisions, and learning notes in the appropriate existing folders.
-- Avoid creating duplicate notes or folders unnecessarily.
-- Never store API keys, passwords, tokens, or unrestricted sensitive production data in notes.
-- If Obsidian access fails, report the error. Do not claim that notes were created or updated unless the operation succeeded.
+```bash
+# Start and stop
+docker compose -f deploy/compose.yaml up -d --build
+docker compose -f deploy/compose.yaml down
 
-### Phase Completion
+# Local development
+uvicorn app.main:create_app --factory --reload     # API
+python -m prodash_sync.main                         # sync worker
+npm --prefix prodash-frontend run dev               # front end
 
-At the end of each phase, report:
+# Database
+alembic upgrade head
+alembic revision -m "describe the change"
 
-1. Work completed.
-2. Files created or modified.
-3. Tests executed and actual results.
-4. Obsidian notes actually created or updated.
-5. Outstanding issues and blockers.
-6. Recommended next steps.
+# First users (password from a hidden prompt or stdin, never as an argument)
+python -m app.cli create-super-admin --ads-id <ADS_ID>
+python -m app.cli seed-test-users                   # AUTH_MODE=local only, one user per role
 
-Stop at the end of each phase and wait for explicit approval before proceeding.
+# Tests and checks
+pytest tests/unit
+docker compose -f deploy/compose.test.yaml up -d && pytest tests/integration
+npm --prefix prodash-frontend run e2e
+ruff check . && ruff format --check . && mypy app prodash-sync
 ```
