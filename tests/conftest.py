@@ -1,6 +1,11 @@
-"""Test environment: settings required at import time of app.main (no real services used)."""
+import asyncio
+import sys
 
-import os
+from app.core.db import use_selector_loop_on_windows
 
-os.environ.setdefault("CENTRAL_DATABASE_URL", "mysql+aiomysql://test:test@localhost:3306/prodash")
-os.environ.setdefault("JWT_SECRET_KEY", "test-secret-" + "t" * 32)
+use_selector_loop_on_windows()
+
+
+def pytest_configure() -> None:
+    if sys.platform == "win32":
+        asyncio.set_event_loop_policy(asyncio.WindowsSelectorEventLoopPolicy())

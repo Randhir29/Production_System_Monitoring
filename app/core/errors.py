@@ -1,79 +1,60 @@
-"""Application error hierarchy (agent.md §7.6). Services raise these; HTTP mapping is in main."""
-
-from __future__ import annotations
+"""Error envelope (agent.md 14.2). One exception type; the code and HTTP status travel with it."""
 
 from typing import Any
 
 
 class AppError(Exception):
-    """Base class: carries the HTTP status and envelope code for the v1 API."""
-
-    http_status = 500
-    code = "INTERNAL_ERROR"
-    message = "An unexpected error occurred"
-
-    def __init__(self, message: str | None = None, **details: Any) -> None:
-        super().__init__(message or self.message)
-        self.message = message or self.message
-        self.details = details
+    def __init__(self, http_status: int, code: str, message: str, details: dict[str, Any] | None = None):
+        super().__init__(message)
+        self.http_status = http_status
+        self.code = code
+        self.message = message
+        self.details = details or {}
 
 
-class PlantNotFound(AppError):
-    http_status = 404
-    code = "PLANT_NOT_FOUND"
-    message = "Plant not found"
-
-    def __init__(self, plant: str) -> None:
-        super().__init__(plant=plant)
+def invalid_credentials() -> AppError:
+    return AppError(401, "INVALID_CREDENTIALS", "Invalid ADS ID or password")
 
 
-class PlantConfigMissing(AppError):
-    http_status = 409
-    code = "PLANT_CONFIG_INCOMPLETE"
-    message = "Plant carousel configuration is incomplete"
-
-    def __init__(self, plant: str) -> None:
-        super().__init__(plant=plant)
+def unauthenticated(message: str = "Authentication required") -> AppError:
+    return AppError(401, "UNAUTHENTICATED", message)
 
 
-class PlantUnreachable(AppError):
-    http_status = 502
-    code = "PLANT_UNREACHABLE"
-    message = "Unable to connect to selected plant"
-
-    def __init__(self, plant: str) -> None:
-        super().__init__(plant=plant)
+def session_expired() -> AppError:
+    return AppError(401, "SESSION_EXPIRED", "Session expired, log in again")
 
 
-class PlantQueryError(AppError):
-    http_status = 502
-    code = "PLANT_QUERY_FAILED"
-    message = "Plant query failed"
-
-    def __init__(self, plant: str, **details: str) -> None:
-        """``details`` are safe, fixed strings only (for example ``reason="timeout"``)."""
-        super().__init__(plant=plant, **details)
+def forbidden(message: str = "You are not allowed to do this") -> AppError:
+    return AppError(403, "FORBIDDEN", message)
 
 
-class ServiceBusy(AppError):
-    """A database connection pool had no free connection in time (503, retry shortly)."""
-
-    http_status = 503
-    code = "SERVICE_BUSY"
-    message = "The service is busy, please retry shortly"
+def not_found(message: str = "Not found") -> AppError:
+    return AppError(404, "NOT_FOUND", message)
 
 
-class AuthError(AppError):
-    """Missing, invalid or expired credentials (401)."""
-
-    http_status = 401
-    code = "UNAUTHENTICATED"
-    message = "Authentication required"
+def plant_not_found() -> AppError:
+    return AppError(404, "PLANT_NOT_FOUND", "Plant not found")
 
 
-class PermissionDenied(AppError):
-    """Authenticated but not allowed (403)."""
+def conflict(message: str, code: str = "CONFLICT") -> AppError:
+    return AppError(409, code, message)
 
-    http_status = 403
-    code = "FORBIDDEN"
-    message = "You do not have permission to perform this action"
+
+def validation_error(message: str, details: dict[str, Any] | None = None) -> AppError:
+    return AppError(422, "VALIDATION_ERROR", message, details)
+
+
+def date_range_too_large(max_days: int) -> AppError:
+    return AppError(422, "DATE_RANGE_TOO_LARGE", "Date range is too large", {"max_days": max_days})
+
+
+def too_many_attempts() -> AppError:
+    return AppError(429, "TOO_MANY_ATTEMPTS", "Too many attempts, try again later")
+
+
+def service_busy() -> AppError:
+    return AppError(503, "SERVICE_BUSY", "Service busy, try again")
+
+
+def auth_service_unavailable() -> AppError:
+    return AppError(503, "AUTH_SERVICE_UNAVAILABLE", "Authentication service unavailable")

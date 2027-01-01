@@ -1,0 +1,66 @@
+name: ci
+on:
+  push: { branches: [main] }
+  pull_request:
+permissions:
+  contents: read
+jobs:
+  backend:
+    runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: postgres:16
+        env:
+          POSTGRES_PASSWORD: ci-only
+          POSTGRES_DB: prodash_test
+        ports: ["5432:5432"]
+        options: >-
+          --health-cmd "pg_isready -U postgres" --health-interval 5s --health-timeout 3s --health-retries 20
+      redis:
+        image: redis:7
+        ports: ["6379:6379"]
+        options: >-
+          --health-cmd "redis-cli ping" --health-interval 5s --health-timeout 3s --health-retries 20
+    env:
+      TEST_DATABASE_URL: postgresql+psycopg://postgres:ci-only@localhost:5432/prodash_test
+      TEST_REDIS_URL: redis://localhost:6379/0
+    steps:
+      - uses: actions/checkout@v4
+      - uses: astral-sh/setup-uv@v5
+      - run: uv sync --frozen
+      - run: uv run ruff check . && uv run ruff format --check .
+      - run: uv run mypy app migrations tests prodash-sync/prodash_sync
+      - run: uv run pytest tests/unit
+      - run: uv run pytest tests/integration --cov=app --cov-report=term
+      - name: Migrations up, down, up
+        env:
+          CENTRAL_DATABASE_URL: postgresql+psycopg://postgres:ci-only@localhost:5432/prodash_test
+        run: |
+          uv run alembic downgrade base
+          uv run alembic upgrade head
+          uv run alembic downgrade base
+          uv run alembic upgrade head
+      - name: API image has no MySQL driver
+        run: |
+          docker build -f deploy/Dockerfile.api -t prodash-api .
+          ! docker run --rm prodash-api python -c "import aiomysql"
+      - run: docker build -f deploy/Dockerfile.sync -t prodash-sync .
+  secret-scan:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: No tracked env files, plant workbooks or IP addresses
+        run: |
+          if git ls-files | grep -E '(^|/)\.env($|\.)' | grep -v '\.env\.example$'; then echo "env file tracked"; exit 1; fi
+          if git ls-files | grep -E '\.xlsx$'; then echo "workbook tracked"; exit 1; fi
+          if git ls-files -- app migrations prodash-sync tests deploy prodash-frontend/src | xargs grep -nE '\b([0-9]{1,3}\.){3}[0-9]{1,3}\b' | grep -vE '0\.0\.0\.0|127\.0\.0\.1'; then echo "IP address in code"; exit 1; fi
+  frontend:
+    runs-on: ubuntu-latest
+    if: hashFiles('prodash-frontend/package.json') != ''
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with: { node-version: 22 }
+      - run: npm --prefix prodash-frontend ci
+      - run: npm --prefix prodash-frontend run lint
+      - run: npm --prefix prodash-frontend run build

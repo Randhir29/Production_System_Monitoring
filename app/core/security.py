@@ -1,175 +1,91 @@
-"""PHP-compatibility helpers (agent.md §8.3) and authentication primitives (§7.8)."""
+"""Password hashing (Argon2id), JWT access tokens, refresh tokens and Fernet (agent.md 13.2, 13.3, 5.1)."""
 
-from __future__ import annotations
-
-import base64
 import hashlib
-import re
+import secrets
 import uuid
-from collections.abc import Mapping, Sequence
-from datetime import UTC, datetime, timedelta
-from typing import Any, Literal
+from dataclasses import dataclass
+from datetime import datetime, timedelta
+from typing import Any
 
-from jose import JWTError, jwt
-from passlib.context import CryptContext
+import jwt
+from argon2 import PasswordHasher
+from argon2.exceptions import InvalidHashError, VerificationError
+from cryptography.fernet import Fernet
 
-from app.core.config import Settings, get_settings
-from app.domain.php_compat import php_round  # noqa: F401  (re-exported)
-
-# ---------------------------------------------------------------------------------------
-# PHP numeric / array compatibility
-# ---------------------------------------------------------------------------------------
-
-_PHP_INT_KEY = re.compile(r"^(0|-?[1-9][0-9]*)$")
+from app.core.errors import unauthenticated
+from app.core.timeutils import utcnow
 
 
-def _normalise_key(key: Any) -> int | str:
-    """PHP array keys: numeric strings such as ``"1"`` become ints."""
-    if isinstance(key, str):
-        return int(key) if _PHP_INT_KEY.match(key) else key
-    return int(key) if isinstance(key, int) else str(key)
+@dataclass(frozen=True)
+class Argon2Params:
+    memory_cost_kib: int = 65536
+    time_cost: int = 3
+    parallelism: int = 4
 
 
-def _items(array: Mapping[Any, Any] | Sequence[Any]) -> list[tuple[int | str, Any]]:
-    if isinstance(array, Mapping):
-        return [(_normalise_key(k), v) for k, v in array.items()]
-    return list(enumerate(array))
+def make_hasher(params: Argon2Params) -> PasswordHasher:
+    return PasswordHasher(
+        memory_cost=params.memory_cost_kib, time_cost=params.time_cost, parallelism=params.parallelism
+    )
 
 
-def php_object_keys(array: Mapping[Any, Any] | Sequence[Any]) -> dict[str, Any]:
-    """Return the array as a JSON-object-shaped dict with string keys (§8.3).
-
-    PHP encodes arrays with non-sequential integer keys as JSON objects (``{"1": …}``).
-    Sequences are keyed by their index. For legacy adapters only.
-    """
-    return {str(k): v for k, v in _items(array)}
+def hash_password(hasher: PasswordHasher, password: str) -> str:
+    return hasher.hash(password)
 
 
-def php_array_merge(*arrays: Mapping[Any, Any] | Sequence[Any]) -> dict[int | str, Any]:
-    """Merge like PHP ``array_merge`` (§5.3.2, D-17).
-
-    String keys: later values overwrite earlier ones (position of first occurrence kept).
-    Integer keys: renumbered from 0 in order and appended. For legacy adapters only.
-    """
-    merged: dict[int | str, Any] = {}
-    next_index = 0
-    for array in arrays:
-        for key, value in _items(array):
-            if isinstance(key, int):
-                merged[next_index] = value
-                next_index += 1
-            else:
-                merged[key] = value
-    return merged
-
-
-# ---------------------------------------------------------------------------------------
-# Passwords: bcrypt(base64(sha384(password))), as stored by myth/auth (§7.8)
-# ---------------------------------------------------------------------------------------
-
-pwd_context = CryptContext(
-    schemes=["bcrypt"], deprecated="auto", bcrypt__default_rounds=12, bcrypt__min_rounds=12
-)
-
-
-def _prehash(password: str) -> str:
-    return base64.b64encode(hashlib.sha384(password.encode()).digest()).decode()
-
-
-def verify_password(password: str, password_hash: str) -> bool:
-    """Check a password against a legacy-compatible hash (``$2y$`` / ``$2b$`` accepted)."""
+def verify_password(hasher: PasswordHasher, stored_hash: str, password: str) -> bool:
     try:
-        return bool(pwd_context.verify(_prehash(password), password_hash))
-    except (ValueError, TypeError):
+        return hasher.verify(stored_hash, password)
+    except (VerificationError, InvalidHashError):
         return False
 
 
-def hash_password(password: str) -> str:
-    """Hash with the same pre-hash as myth/auth so hashes stay interchangeable."""
-    return str(pwd_context.hash(_prehash(password)))
+def needs_rehash(hasher: PasswordHasher, stored_hash: str) -> bool:
+    return hasher.check_needs_rehash(stored_hash)
 
 
-def password_needs_rehash(password_hash: str) -> bool:
-    """True when the stored hash should be upgraded after a successful login."""
-    return bool(pwd_context.needs_update(password_hash))
+def new_refresh_token() -> str:
+    return secrets.token_urlsafe(48)
 
 
-# ---------------------------------------------------------------------------------------
-# JWT
-# ---------------------------------------------------------------------------------------
-
-TokenType = Literal["access", "refresh"]
+def sha256_hex(value: str) -> str:
+    return hashlib.sha256(value.encode()).hexdigest()
 
 
-class TokenError(Exception):
-    """The token is malformed, expired, has a bad signature or is of the wrong type."""
-
-
-def _encode(
-    subject: str,
-    token_type: TokenType,
-    lifetime: timedelta,
-    settings: Settings,
-    extra: dict[str, Any] | None = None,
-    now: datetime | None = None,
+def create_access_token(
+    secret: str, user_id: int, session_id: uuid.UUID, lifetime: timedelta, now: datetime | None = None
 ) -> str:
-    issued = now or datetime.now(UTC)
+    issued = now or utcnow()
     claims: dict[str, Any] = {
-        **(extra or {}),
-        "sub": subject,
-        "type": token_type,
+        "sub": str(user_id),
+        "sid": str(session_id),
+        "type": "access",
         "iat": int(issued.timestamp()),
         "exp": int((issued + lifetime).timestamp()),
         "jti": uuid.uuid4().hex,
     }
-    return str(
-        jwt.encode(claims, settings.jwt_secret_key.get_secret_value(), algorithm=settings.jwt_algorithm)
-    )
+    return jwt.encode(claims, secret, algorithm="HS256")
 
 
-def create_access_token(
-    subject: str | int,
-    roles: Sequence[str] = (),
-    settings: Settings | None = None,
-    now: datetime | None = None,
-) -> str:
-    """Issue an access JWT with ``sub``, ``roles``, ``type``, ``iat``, ``exp``, ``jti``."""
-    cfg = settings or get_settings()
-    return _encode(
-        str(subject),
-        "access",
-        timedelta(minutes=cfg.access_token_expire_minutes),
-        cfg,
-        {"roles": list(roles)},
-        now,
-    )
-
-
-def create_refresh_token(
-    subject: str | int, settings: Settings | None = None, now: datetime | None = None
-) -> str:
-    """Issue a refresh JWT (``type="refresh"``); the caller stores its hash for revocation."""
-    cfg = settings or get_settings()
-    return _encode(str(subject), "refresh", timedelta(days=cfg.refresh_token_expire_days), cfg, None, now)
-
-
-def decode_token(
-    token: str, expected_type: TokenType = "access", settings: Settings | None = None
-) -> dict[str, Any]:
-    """Verify signature and expiry and return the claims.
-
-    Raises ``TokenError`` for any failure, including a token of the wrong type.
-    """
-    cfg = settings or get_settings()
+def decode_access_token(secret: str, token: str) -> dict[str, Any]:
     try:
         claims: dict[str, Any] = jwt.decode(
-            token,
-            cfg.jwt_secret_key.get_secret_value(),
-            algorithms=[cfg.jwt_algorithm],
-            options={"require_sub": True, "require_exp": True, "require_iat": True},
+            token, secret, algorithms=["HS256"], options={"require": ["sub", "sid", "type", "exp", "jti"]}
         )
-    except JWTError as exc:
-        raise TokenError("invalid token") from exc
-    if claims.get("type") != expected_type:
-        raise TokenError("unexpected token type")
+    except jwt.PyJWTError as exc:
+        raise unauthenticated("Invalid or expired token") from exc
+    if claims.get("type") != "access":
+        raise unauthenticated("Invalid or expired token")
     return claims
+
+
+def make_fernet(key: str) -> Fernet:
+    return Fernet(key.encode())
+
+
+def encrypt_secret(fernet: Fernet, plain: str) -> str:
+    return fernet.encrypt(plain.encode()).decode()
+
+
+def decrypt_secret(fernet: Fernet, token: str) -> str:
+    return fernet.decrypt(token.encode()).decode()

@@ -1,23 +1,15 @@
-"""FastAPI application factory (agent.md §7.2, §7.6, §7.9).
+"""Application factory: routers, middleware, exception handlers and lifespan (agent.md 2.4)."""
 
-Run with::
-
-    uvicorn app.main:app --loop app.core.db:selector_loop_factory
-"""
-
-from __future__ import annotations
-
-import json
+import asyncio
 import logging
-import logging.config
-import re
 import time
 import uuid
 from collections.abc import AsyncIterator, Awaitable, Callable
 from contextlib import asynccontextmanager
 from typing import Any
 
-from fastapi import FastAPI, Request, Response, status
+import sentry_sdk
+from fastapi import FastAPI, Request, Response
 from fastapi.encoders import jsonable_encoder
 from fastapi.exceptions import RequestValidationError
 from fastapi.middleware.cors import CORSMiddleware
@@ -25,232 +17,166 @@ from fastapi.responses import JSONResponse
 from sqlalchemy.exc import TimeoutError as PoolTimeoutError
 from starlette.exceptions import HTTPException as StarletteHTTPException
 
-from app.api import legacy as legacy_api
-from app.api import v1 as v1_api
-from app.core.cache import TTLCache
+from app import __version__
 from app.core.config import Settings, get_settings
-from app.core.db import (
-    PlantDatabases,
-    configure_event_loop_policy,
-    create_central_engine,
-    create_central_sessionmaker,
-)
-from app.core.errors import AppError, ServiceBusy
-from app.domain.static_config import load_static_config
+from app.core.db import create_engine, create_sessionmaker, use_selector_loop_on_windows
+from app.core.errors import AppError, service_busy
+from app.core.logging import configure_logging, request_id_var, resolve_request_id, sap_id_var, user_id_var
+from app.core.metrics import DB_POOL_IN_USE, HTTP_REQUESTS, HTTP_SECONDS
+from app.core.migrations import is_current
+from app.core.redis import make_redis
+from app.core.security import hash_password, make_hasher
+from app.modules.audit.api import router as audit_router
+from app.modules.auth.api import admin_router, auth_router
+from app.modules.settings.api import router as settings_router
+from app.modules.system.api import metrics_router
+from app.modules.system.api import router as system_router
 
 logger = logging.getLogger("prodash.main")
-access_logger = logging.getLogger("prodash.access")
-
+API_PREFIX = "/api/v1"
 REQUEST_ID_HEADER = "X-Request-ID"
-# Letters, digits, dot, underscore and hyphen, 1-64 characters (agent.md §7.7). Matched with
-# fullmatch: a "$" anchor would also accept a trailing newline.
-REQUEST_ID_PATTERN = re.compile(r"[A-Za-z0-9._-]{1,64}")
 
 
-def resolve_request_id(supplied: str | None) -> str:
-    """Return the client's request id if it is safe to echo and log, else a fresh server-side id.
-
-    The id is copied into a response header, the error envelope and log lines, so anything that
-    could forge a log entry or a header (line breaks, spaces, control characters, ``key=value``
-    text, non-ASCII, very long values) is replaced rather than sanitised.
-    """
-    if supplied is not None and REQUEST_ID_PATTERN.fullmatch(supplied):
-        return supplied
-    return uuid.uuid4().hex
-
-
-class _JsonFormatter(logging.Formatter):
-    """One JSON object per log line."""
-
-    def format(self, record: logging.LogRecord) -> str:
-        payload: dict[str, Any] = {
-            "ts": self.formatTime(record, "%Y-%m-%dT%H:%M:%S%z"),
-            "level": record.levelname,
-            "logger": record.name,
-            "msg": record.getMessage(),
-        }
-        if record.exc_info:
-            payload["exc"] = self.formatException(record.exc_info)
-        return json.dumps(payload, default=str)
-
-
-def _configure_logging(settings: Settings) -> None:
-    logging.config.dictConfig(
-        {
-            "version": 1,
-            "disable_existing_loggers": False,
-            "formatters": {
-                "json": {"()": _JsonFormatter},
-                "plain": {"format": "%(asctime)s %(levelname)s %(name)s %(message)s"},
-            },
-            "handlers": {
-                "console": {
-                    "class": "logging.StreamHandler",
-                    "formatter": "json" if settings.log_json else "plain",
-                }
-            },
-            "loggers": {"prodash": {"level": settings.log_level, "handlers": ["console"]}},
-        }
-    )
-
-
-def _log_access(request: Request, status_code: int, started: float, request_id: str) -> None:
-    """One access-log line per request: method, path (no query string), status, duration, id."""
-    access_logger.info(
-        "request method=%s path=%s status=%s duration_ms=%.1f request_id=%s",
-        request.method,
-        request.url.path,
-        status_code,
-        (time.perf_counter() - started) * 1000,
-        request_id,
-    )
-
-
-def _error_response(
-    request: Request,
-    http_status: int,
-    code: str,
-    message: str,
-    details: Any = None,
+def _envelope(
+    request: Request, status_code: int, code: str, message: str, details: dict[str, Any] | None = None
 ) -> JSONResponse:
-    """Build the v1 error envelope (§7.6). Never carries stack traces, SQL or DSNs."""
-    request_id = getattr(request.state, "request_id", None) or uuid.uuid4().hex
+    request_id = request_id_var.get() or uuid.uuid4().hex
     body = {
         "status": "failure",
         "error": {"code": code, "message": message, "details": details or {}},
         "request_id": request_id,
     }
-    return JSONResponse(body, status_code=http_status, headers={REQUEST_ID_HEADER: request_id})
+    return JSONResponse(body, status_code=status_code, headers={REQUEST_ID_HEADER: request_id})
 
 
-async def _http_exception_handler(request: Request, exc: Exception) -> JSONResponse:
-    assert isinstance(exc, StarletteHTTPException)
-    code = {401: "UNAUTHENTICATED", 403: "FORBIDDEN", 404: "NOT_FOUND"}.get(
-        exc.status_code, f"HTTP_{exc.status_code}"
-    )
-    message = exc.detail if isinstance(exc.detail, str) else "Request failed"
-    response = _error_response(request, exc.status_code, code, message)
-    for name, value in (exc.headers or {}).items():
-        response.headers[name] = value
-    return response
-
-
-async def _validation_exception_handler(request: Request, exc: Exception) -> JSONResponse:
-    assert isinstance(exc, RequestValidationError)
-    errors = jsonable_encoder(exc.errors(), exclude={"input", "ctx", "url"})
-    return _error_response(
-        request,
-        422,
-        "VALIDATION_ERROR",
-        "Request validation failed",
-        {"errors": errors},
-    )
-
-
-async def _app_error_handler(request: Request, exc: Exception) -> JSONResponse:
+async def _app_error(request: Request, exc: Exception) -> JSONResponse:
     assert isinstance(exc, AppError)
-    response = _error_response(request, exc.http_status, exc.code, exc.message, exc.details)
+    response = _envelope(request, exc.http_status, exc.code, exc.message, exc.details)
     if exc.http_status == 401:
         response.headers["WWW-Authenticate"] = "Bearer"
     return response
 
 
-async def _pool_timeout_handler(request: Request, exc: Exception) -> JSONResponse:
-    """A pool had no free connection within its timeout: answer 503 instead of a generic 500."""
-    logger.warning("database pool timeout path=%s", request.url.path)
-    response = await _app_error_handler(request, ServiceBusy())
-    response.headers["Retry-After"] = "1"
-    return response
+async def _http_error(request: Request, exc: Exception) -> JSONResponse:
+    assert isinstance(exc, StarletteHTTPException)
+    mapping = {401: "UNAUTHENTICATED", 403: "FORBIDDEN", 404: "NOT_FOUND", 405: "NOT_FOUND"}
+    code = mapping.get(exc.status_code, "CONFLICT" if exc.status_code == 409 else "INTERNAL_ERROR")
+    return _envelope(
+        request, exc.status_code, code, "Not found" if exc.status_code in (404, 405) else "Request failed"
+    )
 
 
-async def _unhandled_exception_handler(request: Request, exc: Exception) -> JSONResponse:
-    logger.error(
-        "unhandled exception method=%s path=%s",
-        request.method,
-        request.url.path,
-        exc_info=exc,
-    )
-    return _error_response(
-        request,
-        status.HTTP_500_INTERNAL_SERVER_ERROR,
-        "INTERNAL_ERROR",
-        "An unexpected error occurred",
-    )
+async def _validation_error(request: Request, exc: Exception) -> JSONResponse:
+    assert isinstance(exc, RequestValidationError)
+    errors = jsonable_encoder(exc.errors(), exclude={"input", "ctx", "url"})
+    return _envelope(request, 422, "VALIDATION_ERROR", "Request validation failed", {"errors": errors})
+
+
+async def _pool_timeout(request: Request, exc: Exception) -> JSONResponse:
+    logger.warning("database pool timeout", extra={"path": request.url.path})
+    return await _app_error(request, service_busy())
+
+
+async def _unhandled(request: Request, exc: Exception) -> JSONResponse:
+    logger.error("unhandled exception", exc_info=exc, extra={"path": request.url.path})
+    return _envelope(request, 500, "INTERNAL_ERROR", "An unexpected error occurred")
 
 
 def create_app(settings: Settings | None = None) -> FastAPI:
-    """Build the application: routers, middleware, exception handlers and lifespan."""
     cfg = settings or get_settings()
 
     @asynccontextmanager
     async def lifespan(app: FastAPI) -> AsyncIterator[None]:
-        configure_event_loop_policy()
-        _configure_logging(cfg)
-        load_static_config(cfg.static_plant_config_path)  # fail fast on a missing/invalid file
-        engine = create_central_engine(cfg)
-        app.state.settings = cfg
-        app.state.central_engine = engine
-        app.state.central_sessionmaker = create_central_sessionmaker(engine)
-        app.state.plant_databases = PlantDatabases(cfg)
-        app.state.response_cache = TTLCache(cfg.response_cache_ttl_s, cfg.response_cache_max_entries)
-        logger.info("startup complete env=%s", cfg.app_env)
+        use_selector_loop_on_windows()
+        configure_logging(cfg.tech.log_level)
+        if cfg.sentry_dsn:
+            sentry_sdk.init(dsn=cfg.sentry_dsn, before_send=_strip_request_data)
+        engine = create_engine(
+            cfg.central_database_url.get_secret_value(), cfg.tech.pool_size, cfg.tech.max_overflow,
+            cfg.tech.connect_timeout_seconds, cfg.tech.pool_timeout_seconds,
+        )  # fmt: skip
+        try:
+            if not await is_current(engine):
+                raise RuntimeError("The database is not at the expected migration. Run: alembic upgrade head")
+            hasher = make_hasher(cfg.tech.argon2)
+            app.state.settings = cfg
+            app.state.engine = engine
+            app.state.sessionmaker = create_sessionmaker(engine)
+            app.state.hasher = hasher
+            app.state.dummy_hash = await asyncio.to_thread(hash_password, hasher, uuid.uuid4().hex)
+            redis = make_redis(cfg.redis_url.get_secret_value())
+            try:
+                await redis.ping()
+            except Exception:  # Redis down at start is allowed; requests fall back to the database
+                logger.warning("redis unreachable at start; running degraded")
+            app.state.redis = redis
+        except BaseException:
+            await engine.dispose()
+            raise
+        logger.info("startup complete", extra={"path": API_PREFIX})
         try:
             yield
         finally:
-            await app.state.plant_databases.dispose()
+            if app.state.redis is not None:
+                await app.state.redis.aclose()
             await engine.dispose()
             logger.info("shutdown complete")
 
-    docs = cfg.docs_active
+    docs = cfg.app_env != "production"
     app = FastAPI(
-        title=cfg.app_name,
-        version="0.1.0",
-        debug=cfg.debug,
-        lifespan=lifespan,
-        docs_url="/docs" if docs else None,
-        redoc_url="/redoc" if docs else None,
-        openapi_url="/openapi.json" if docs else None,
-    )
-
-    # Registered before the request-id middleware on purpose: the middleware added last is the
-    # outermost, and it must see CORS preflight (OPTIONS) requests that CORSMiddleware answers itself.
-    if cfg.cors_origins:
+        title="ProDash API", version=__version__, lifespan=lifespan,
+        docs_url="/docs" if docs else None, redoc_url=None, openapi_url="/openapi.json" if docs else None,
+    )  # fmt: skip
+    if cfg.tech.cors_origins:
         app.add_middleware(
-            CORSMiddleware,
-            allow_origins=cfg.cors_origins,
-            allow_methods=["*"],
-            allow_headers=["*"],
-        )
+            CORSMiddleware, allow_origins=cfg.tech.cors_origins, allow_credentials=True,
+            allow_methods=["*"], allow_headers=["*"],
+        )  # fmt: skip
 
     @app.middleware("http")
-    async def request_id_middleware(
+    async def request_context(
         request: Request, call_next: Callable[[Request], Awaitable[Response]]
     ) -> Response:
         request_id = resolve_request_id(request.headers.get(REQUEST_ID_HEADER))
-        request.state.request_id = request_id
+        request_id_var.set(request_id)
+        user_id_var.set(None)
+        sap_id_var.set(None)
         started = time.perf_counter()
+        status = 500
         try:
             response = await call_next(request)
-        except Exception:
-            # Unhandled: ServerErrorMiddleware (outside this one) answers with the 500 handler and
-            # re-raises to the server, so the request would otherwise leave no access-log line.
-            _log_access(request, status.HTTP_500_INTERNAL_SERVER_ERROR, started, request_id)
-            raise
-        response.headers[REQUEST_ID_HEADER] = request_id
-        _log_access(request, response.status_code, started, request_id)
-        return response
+            status = response.status_code
+            response.headers[REQUEST_ID_HEADER] = request_id
+            return response
+        finally:
+            elapsed = time.perf_counter() - started
+            route = getattr(request.scope.get("route"), "path", "unmatched")
+            HTTP_REQUESTS.labels(request.method, route, str(status)).inc()
+            HTTP_SECONDS.labels(request.method, route).observe(elapsed)
+            engine = getattr(request.app.state, "engine", None)
+            if engine is not None:
+                DB_POOL_IN_USE.labels(process="api").set(engine.pool.checkedout())
+            logger.info(
+                "request",
+                extra={"path": request.url.path, "status": status, "duration_ms": round(elapsed * 1000, 1)},
+            )
 
-    app.add_exception_handler(StarletteHTTPException, _http_exception_handler)
-    app.add_exception_handler(RequestValidationError, _validation_exception_handler)
-    app.add_exception_handler(AppError, _app_error_handler)
-    app.add_exception_handler(PoolTimeoutError, _pool_timeout_handler)
-    app.add_exception_handler(Exception, _unhandled_exception_handler)
+    app.add_exception_handler(AppError, _app_error)
+    app.add_exception_handler(StarletteHTTPException, _http_error)
+    app.add_exception_handler(RequestValidationError, _validation_error)
+    app.add_exception_handler(PoolTimeoutError, _pool_timeout)
+    app.add_exception_handler(Exception, _unhandled)
 
-    app.include_router(v1_api.router, prefix=cfg.api_v1_prefix)
-    if cfg.legacy_api_enabled:
-        app.include_router(legacy_api.router, prefix=cfg.legacy_prefix)
-
+    for router in (system_router, auth_router, admin_router, settings_router, audit_router):
+        app.include_router(router, prefix=API_PREFIX)
+    app.include_router(metrics_router)
     return app
 
 
-app = create_app()
+def _strip_request_data(event: Any, hint: Any) -> Any:
+    """Remove bodies, cookies and authorisation headers before sending to Sentry (agent.md 16.3)."""
+    request = event.get("request")
+    if request:
+        for key in ("data", "cookies", "headers", "query_string"):
+            request.pop(key, None)
+    return event

@@ -1,6 +1,16 @@
 .env
 .env.*
+!.env.example
+.vscode/mcp.json
 __pycache__/
 *.pyc
 .venv/
+.mypy_cache/
+.pytest_cache/
+.ruff_cache/
+.coverage
+htmlcov/
+node_modules/
+dist/
 Database.php
+*.xlsx

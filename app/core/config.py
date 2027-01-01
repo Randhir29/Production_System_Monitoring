@@ -1,117 +1,116 @@
-"""Application settings (agent.md §7.5).
+"""Configuration and unsafe-start refusal (agent.md 17.2, 13.1).
 
-Every value comes from the process environment or ``.env``. Legacy variable names that
-appeared in the first ``.env.example`` (``CENTRAL_DB_URL``, ``JWT_SECRET``,
-``JWT_EXPIRE_MINUTES``) are accepted as aliases of the canonical §7.5 names.
+Secrets and mode switches come from the environment. Non-secret technical values come from
+prodash.toml. Anything an administrator changes at run time lives in app_settings (modules/settings).
 """
 
-from __future__ import annotations
-
+import tomllib
 from functools import lru_cache
-from typing import Literal
+from pathlib import Path
+from typing import Literal, Self
 
-from pydantic import AliasChoices, Field, SecretStr
+from cryptography.fernet import Fernet
+from pydantic import BaseModel, Field, SecretStr, field_validator, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
+
+from app.core.security import Argon2Params
+
+
+class TechConfig(BaseModel):
+    log_level: Literal["DEBUG", "INFO", "WARNING", "ERROR", "CRITICAL"] = "INFO"
+    pool_size: int = Field(default=5, ge=1)
+    max_overflow: int = Field(default=10, ge=0)
+    connect_timeout_seconds: int = Field(default=10, ge=1)
+    pool_timeout_seconds: int = Field(default=10, ge=1)
+    workers: int = Field(default=2, ge=1)
+    trusted_proxies: list[str] = Field(default_factory=list)
+    cors_origins: list[str] = Field(default_factory=list)
+    attachment_dir: str = "/data/attachments"
+    archive_dir: str = "/data/archive"
+    argon2: Argon2Params = Field(default_factory=Argon2Params)
+
+    @classmethod
+    def from_file(cls, path: Path) -> Self:
+        if not path.is_file():
+            return cls()
+        raw = tomllib.loads(path.read_text(encoding="utf-8"))
+        db, api = raw.get("database", {}), raw.get("api", {})
+        argon = raw.get("argon2", {})
+        return cls(
+            log_level=raw.get("logging", {}).get("level", "INFO"),
+            pool_size=db.get("pool_size", 5),
+            max_overflow=db.get("max_overflow", 10),
+            connect_timeout_seconds=db.get("connect_timeout_seconds", 10),
+            pool_timeout_seconds=db.get("pool_timeout_seconds", 10),
+            workers=api.get("workers", 2),
+            trusted_proxies=api.get("trusted_proxies", []),
+            cors_origins=api.get("cors_origins", []),
+            attachment_dir=api.get("attachment_dir", "/data/attachments"),
+            archive_dir=api.get("archive_dir", "/data/archive"),
+            argon2=Argon2Params(**argon),
+        )
 
 
 class Settings(BaseSettings):
-    """Typed runtime configuration. Secrets use ``SecretStr`` so they never reach logs or reprs."""
+    model_config = SettingsConfigDict(env_file=".env", extra="ignore", case_sensitive=False)
 
-    model_config = SettingsConfigDict(
-        env_file=".env",
-        env_file_encoding="utf-8",
-        extra="ignore",
-        case_sensitive=False,
-        validate_by_name=True,
-        validate_by_alias=True,
-    )
+    app_env: Literal["development", "test", "production"]
+    auth_mode: Literal["local", "ldap"]
+    central_database_url: SecretStr
+    redis_url: SecretStr
+    jwt_secret_key: SecretStr
+    fernet_key: SecretStr
+    ldap_client_id: str | None = None
+    ldap_client_secret: SecretStr | None = None
+    ldap_token_url: str | None = None
+    ldap_auth_url: str | None = None
+    smtp_host: str | None = None
+    smtp_port: int | None = None
+    smtp_user: str | None = None
+    smtp_password: SecretStr | None = None
+    smtp_from: str | None = None
+    sentry_dsn: str | None = None
+    prodash_config: str = "deploy/config/prodash.toml"
+    tech: TechConfig = Field(default_factory=TechConfig)
 
-    # --- application -------------------------------------------------------------------
-    app_name: str = Field(default="ProDash API", description="Title shown in OpenAPI.")
-    app_env: Literal["development", "test", "production"] = Field(default="development")
-    debug: bool = Field(default=False)
-    docs_enabled: bool = Field(
-        default=False,
-        description="Expose Swagger/ReDoc in production (always on outside production).",
-    )
-    api_v1_prefix: str = Field(default="/api/v1")
-    legacy_api_enabled: bool = Field(default=True)
-    legacy_prefix: str = Field(default="/prodash")
-    timezone: str = Field(default="Asia/Kolkata")
+    @field_validator("central_database_url")
+    @classmethod
+    def _postgres_only(cls, value: SecretStr) -> SecretStr:
+        url = value.get_secret_value()
+        if not url.startswith(("postgresql://", "postgresql+psycopg://")):
+            raise ValueError("CENTRAL_DATABASE_URL must be a PostgreSQL URL (postgresql+psycopg://)")
+        if url.startswith("postgresql://"):
+            return SecretStr("postgresql+psycopg://" + url.removeprefix("postgresql://"))
+        return value
 
-    # --- central database --------------------------------------------------------------
-    central_database_url: SecretStr = Field(
-        validation_alias=AliasChoices("CENTRAL_DATABASE_URL", "CENTRAL_DB_URL"),
-        description="postgresql+psycopg://… or mysql+aiomysql://…",
-    )
-    central_db_pool_size: int = Field(default=5, ge=1)
-    central_db_max_overflow: int = Field(default=10, ge=0)
-    central_db_connect_timeout_s: int = Field(default=10, ge=1)
-    central_db_pool_timeout_s: int = Field(
-        default=10,
-        ge=1,
-        description="Seconds a request waits for a free central connection before answering 503.",
-    )
-    legacy_mysql_url: SecretStr | None = Field(
-        default=None, description="Source for the migrate-central-data CLI."
-    )
+    @field_validator("jwt_secret_key")
+    @classmethod
+    def _jwt_length(cls, value: SecretStr) -> SecretStr:
+        if len(value.get_secret_value().encode()) < 32:
+            raise ValueError("JWT_SECRET_KEY must be at least 32 bytes")
+        return value
 
-    # --- plant databases (read-only PostgreSQL) ----------------------------------------
-    plant_db_port: int = Field(default=5432, ge=1, le=65535)
-    plant_db_pool_size: int = Field(default=2, ge=1)
-    plant_db_max_overflow: int = Field(default=3, ge=0)
-    plant_db_connect_timeout_s: int = Field(default=10, ge=1)
-    plant_db_statement_timeout_ms: int = Field(default=120_000, ge=1)
-    plant_engine_cache_max: int = Field(default=64, ge=1)
-    plant_engine_ttl_s: int = Field(default=3600, ge=1)
-    plant_max_concurrency: int = Field(default=4, ge=1)
+    @field_validator("fernet_key")
+    @classmethod
+    def _fernet_valid(cls, value: SecretStr) -> SecretStr:
+        try:
+            Fernet(value.get_secret_value().encode())
+        except (ValueError, TypeError) as exc:
+            raise ValueError("FERNET_KEY is not a valid Fernet key") from exc
+        return value
 
-    # --- static plant configuration ----------------------------------------------------
-    static_plant_config_path: str = Field(default="config/static_plant_config.yaml")
-
-    # --- auth --------------------------------------------------------------------------
-    jwt_secret_key: SecretStr = Field(
-        validation_alias=AliasChoices("JWT_SECRET_KEY", "JWT_SECRET"),
-        min_length=32,
-        description="HMAC secret, at least 32 characters.",
-    )
-    jwt_algorithm: Literal["HS256", "HS384", "HS512"] = Field(default="HS256")
-    access_token_expire_minutes: int = Field(
-        default=30,
-        ge=1,
-        validation_alias=AliasChoices("ACCESS_TOKEN_EXPIRE_MINUTES", "JWT_EXPIRE_MINUTES"),
-    )
-    refresh_token_expire_days: int = Field(default=7, ge=1)
-    auth_enabled: bool = Field(default=True)
-    service_api_keys: list[str] = Field(
-        default_factory=list,
-        description="SHA-256 hex digests of the keys accepted for E27 (X-API-Key).",
-    )
-    login_max_attempts: int = Field(default=5, ge=1, description="Failures before lockout.")
-    login_lockout_minutes: int = Field(default=15, ge=1)
-
-    # --- response cache ------------------------------------------------------------------
-    response_cache_ttl_s: int = Field(
-        default=0, ge=0, le=300, description="In-process TTL for dashboard-polled reads; 0 = off."
-    )
-    response_cache_max_entries: int = Field(default=1024, ge=1)
-
-    # --- HTTP edge ---------------------------------------------------------------------
-    cors_origins: list[str] = Field(default_factory=list)
-    trusted_proxies: list[str] = Field(default_factory=list)
-
-    # --- logging -----------------------------------------------------------------------
-    log_level: Literal["DEBUG", "INFO", "WARNING", "ERROR", "CRITICAL"] = Field(default="INFO")
-    log_json: bool = Field(default=True)
-    slow_query_ms: int = Field(default=5000, ge=1)
+    @model_validator(mode="after")
+    def _safe_start(self) -> Self:
+        if self.auth_mode == "local" and self.app_env == "production":
+            raise ValueError("AUTH_MODE=local is not allowed when APP_ENV=production")
+        self.tech = TechConfig.from_file(Path(self.prodash_config))
+        return self
 
     @property
-    def docs_active(self) -> bool:
-        """Whether Swagger/ReDoc/openapi.json are served (agent.md §7.5)."""
-        return self.app_env != "production" or self.docs_enabled
+    def secure_cookies(self) -> bool:
+        return self.app_env != "development"
 
 
 @lru_cache
 def get_settings() -> Settings:
-    """Return the process-wide settings, loading and validating them on first use."""
-    return Settings()  # type: ignore[call-arg]  # required fields come from the environment
+    return Settings()

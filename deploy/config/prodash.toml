@@ -1,0 +1,21 @@
+# Non-secret technical values needed before the database is read (agent.md 17.2).
+[logging]
+level = "INFO"
+
+[database]
+pool_size = 5
+max_overflow = 10
+connect_timeout_seconds = 10
+pool_timeout_seconds = 10
+
+[api]
+workers = 2
+trusted_proxies = []
+attachment_dir = "/data/attachments"
+archive_dir = "/data/archive"
+cors_origins = []
+
+[argon2]
+memory_cost_kib = 65536
+time_cost = 3
+parallelism = 4

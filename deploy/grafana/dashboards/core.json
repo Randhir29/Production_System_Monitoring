@@ -1,0 +1,13 @@
+{
+  "title": "ProDash Core",
+  "uid": "prodash-core",
+  "schemaVersion": 39,
+  "panels": [
+    {"id": 1, "type": "timeseries", "title": "HTTP requests per second", "gridPos": {"x": 0, "y": 0, "w": 12, "h": 8},
+     "targets": [{"expr": "sum by (status) (rate(prodash_http_requests_total[5m]))"}]},
+    {"id": 2, "type": "stat", "title": "Seconds since last sync heartbeat", "gridPos": {"x": 12, "y": 0, "w": 12, "h": 8},
+     "targets": [{"expr": "time() - prodash_job_last_success_timestamp{job=\"heartbeat\"}"}]},
+    {"id": 3, "type": "text", "title": "Core rule panel (placeholder, filled in P3)", "gridPos": {"x": 0, "y": 8, "w": 24, "h": 4},
+     "options": {"content": "Core-rule metrics arrive with the analytics phase."}}
+  ]
+}
